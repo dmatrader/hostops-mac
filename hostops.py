@@ -76,6 +76,7 @@ def serve(root):
             profile = cfg["local_profile"]
             env.update(HOSTOPS_LOCAL_PROFILE=profile["path"], HOSTOPS_PROFILE_SHA256=profile["sha256"])
         env.update(HOSTOPS_WORKSPACE=cfg["workspace"], HOSTOPS_PORT=str(cfg["port"]),
+                   HOSTOPS_MANAGED_VENV=str(root / "python"),
                    HOSTOPS_MAC_STATE=cfg["state"], HOSTOPS_MAC_LOG_DIR=str(cfg.get("logs", Path.home() / "Library/Logs")), HOSTOPS_AUTH_DIR=cfg["auth"],
                    HOSTOPS_DISK_WATCHER=str(app / "disk_event_watcher"),
                    HOSTOPS_LAUNCH_SCRIPTS=str(root / "scripts"), HOSTOPS_LAUNCH_LABEL=cfg["label"],

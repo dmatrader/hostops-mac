@@ -52,6 +52,8 @@ BASE_DIR = Path(os.environ.get("HOSTOPS_WORKSPACE", BASE_DIR)).resolve()
 STATE_DIR = Path(os.environ.get("HOSTOPS_MAC_STATE", APP_DIR)).resolve()
 VENV_DIR = BASE_DIR / "venv"
 VENV_PYTHON = VENV_DIR / "bin" / "python"
+_managed_venv = os.environ.get("HOSTOPS_MANAGED_VENV")
+HOSTOPS_VENV = Path(_managed_venv).resolve() if _managed_venv else None
 DATA_FILE = STATE_DIR / ".agent_process_console.json"
 CONSOLE_SCRIPT = Path(__file__).resolve()
 SELF_RESTART_LOG = STATE_DIR / ".agent_restart_debug.log"
@@ -916,59 +918,53 @@ def _same_executable(a: str, b: str) -> bool:
         return os.path.realpath(a) == os.path.realpath(b)
 
 
-def _python_launcher_env(launcher: str | None) -> tuple[str, str] | None:
-    if not launcher:
-        return None
-    path = Path(launcher)
-    raw = str(path)
-    try:
-        path.relative_to(VENV_DIR)
-        return "cursor_venv", str(VENV_PYTHON)
-    except ValueError:
-        pass
-    if _is_relative_to(path, VENV_DIR):
-        return "cursor_venv", str(VENV_PYTHON)
-    if f"{os.sep}.venv{os.sep}bin{os.sep}" in raw or f"{os.sep}venv{os.sep}bin{os.sep}" in raw:
-        return "project_venv", raw
-    try:
-        resolved = path.resolve()
-    except OSError:
-        resolved = path
-    if _is_relative_to(resolved, VENV_DIR):
-        return "cursor_venv", str(VENV_PYTHON)
-    normalized = str(resolved)
-    if f"{os.sep}.venv{os.sep}bin{os.sep}" in normalized or f"{os.sep}venv{os.sep}bin{os.sep}" in normalized:
-        return "project_venv", str(path)
-    return None
+def _python_env_at(prefix: Path) -> str:
+    # Resolve the prefix, not bin/python: venv executables often link to a shared binary.
+    if not prefix.is_absolute():
+        return ""
+    prefix = prefix.resolve()
+    if HOSTOPS_VENV == prefix:
+        return "hostops_venv"
+    if prefix == VENV_DIR.resolve():
+        return "cursor_venv"
+    if (prefix / "pyvenv.cfg").is_file():
+        return "project_venv"
+    return ""
 
 
-def _python_virtual_env_source(virtual_env: str | None) -> tuple[str, str] | None:
-    if not virtual_env:
-        return None
-    path = Path(virtual_env)
+def _process_python_env(proc, executable):
+    if proc.pid == os.getpid():
+        if sys.prefix == sys.base_prefix:
+            return "system", sys.executable
+        return _python_env_at(Path(sys.prefix)) or "project_venv", sys.executable
+
     try:
-        resolved = path.resolve()
-    except OSError:
-        resolved = path
-    try:
-        cursor_resolved = VENV_DIR.resolve()
-    except OSError:
-        cursor_resolved = VENV_DIR
-    if resolved == cursor_resolved or _is_relative_to(resolved, cursor_resolved):
-        return "cursor_venv", str(VENV_PYTHON)
-    if path.name in (".venv", "venv"):
-        python = path / "bin" / "python"
-        return "project_venv", str(python if python.exists() else path)
-    return None
+        env = proc.environ()
+    except (psutil.Error, OSError, SystemError):
+        env = {}
+    # macOS framework builds can expose the underlying Python.app in argv[0].
+    # The launcher path identifies the interpreter even with a stale VIRTUAL_ENV.
+    launcher = Path(env.get("__PYVENV_LAUNCHER__") or executable)
+    if launcher.is_absolute() and launcher.parent.name == "bin":
+        return _python_env_at(launcher.parent.parent) or "system", str(launcher)
+    virtual_env = env.get("VIRTUAL_ENV")
+    if virtual_env:
+        prefix = Path(virtual_env)
+        source = _python_env_at(prefix)
+        if source:
+            return source, str(prefix / "bin/python")
+    return "system", executable
 
 
 def _python_env_detail(source: str) -> str:
+    if source == "hostops_venv":
+        return "使用 HostOps 安装目录中的专用虚拟环境"
     if source == "cursor_venv":
         return f"已在共享环境 {VENV_DIR} 中运行"
     if source == "project_venv":
-        return "已在项目自己的 .venv/venv 中运行，不是 工作区共享 venv"
+        return "使用项目自己的 Python 虚拟环境"
     if source == "system":
-        return "当前进程看起来是系统/Homebrew Python，建议用 工作区 venv 重启"
+        return "使用系统或独立安装的基础 Python 解释器"
     if source == "node":
         return "Node 进程"
     return "未能确认 Python 环境"
@@ -1128,26 +1124,14 @@ def _clear_program_runtime_fields(prog: dict[str, Any]) -> None:
 
 
 def _format_cmdline_display(cmdline: list[str], proc: psutil.Process) -> tuple[str, str]:
-    """展示用 cmdline；python 来源标记 cursor_venv / project_venv / system / node。"""
+    """生成展示用命令行和运行环境标签。"""
     if not cmdline:
         return "", ""
     display = list(cmdline)
     source = ""
     exe_name = Path(display[0]).name.lower()
     if "python" in exe_name:
-        env = {}
-        try:
-            env = proc.environ()
-        except (psutil.AccessDenied, psutil.NoSuchProcess, OSError, SystemError):
-            pass
-        virtual_env = env.get("VIRTUAL_ENV") or ""
-        launcher = env.get("__PYVENV_LAUNCHER__") or ""
-        detected = _python_virtual_env_source(virtual_env) or _python_launcher_env(launcher) or _python_launcher_env(display[0])
-        if detected:
-            source, display_python = detected
-            display[0] = display_python
-        else:
-            source = "system"
+        source, display[0] = _process_python_env(proc, display[0])
     elif exe_name in ("node", "nodejs"):
         source = "node"
     return " ".join(display), source
@@ -3003,6 +2987,7 @@ tr:last-child td{border-bottom:none}
 #panel-web table,#panel-processes table{table-layout:fixed;min-width:1080px}
 #panel-web th:last-child,#panel-processes th:last-child{width:280px}
 #panel-web th:nth-child(2),#panel-processes th:nth-child(3){width:clamp(130px,16vw,260px)}
+#panel-processes th:nth-child(5){width:184px}
 #panel-web td,#panel-processes td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #panel-web td.toolbar,#panel-processes td.toolbar{display:table-cell}
 .cmd{max-width:360px;word-break:break-all;font-family:ui-monospace,Menlo,monospace;font-size:11px}
@@ -3190,9 +3175,10 @@ function folderLabel(row){
   return `<span class="tag folder">${esc(grand)}</span>/<span class="tag folder">${esc(parent)}</span>`;
 }
 function envTag(e){
+  if(e==='hostops_venv') return '<span class="tag venv" title="HostOps 安装目录中的专用虚拟环境">HostOps 专用 venv</span>';
   if(e==='cursor_venv') return `<span class="tag venv" title="${esc(CURSOR_VENV)}">工作区 venv</span>`;
-  if(e==='project_venv') return '<span class="tag warn" title="项目自己的 .venv/venv，不是 工作区共享 venv">项目 venv</span>';
-  if(e==='system') return '<span class="tag fail" title="本机系统/Homebrew Python，不是 工作区 venv">系统 Python</span>';
+  if(e==='project_venv') return '<span class="tag warn" title="项目自己的 Python 虚拟环境">项目 venv</span>';
+  if(e==='system') return '<span class="tag fail" title="系统或独立安装的基础 Python 解释器">系统 Python</span>';
   if(e==='node') return '<span class="tag sys">node</span>';
   return e ? `<span class="tag warn">${esc(e)}</span>` : '<span class="tag warn">未知环境</span>';
 }
