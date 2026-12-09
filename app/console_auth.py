@@ -21,6 +21,10 @@ LOCAL_PASSWORD = re.compile(rb"[!-~]{5,42}")
 class ConsoleAuth:
     lifetime = 12 * 60 * 60
 
+    def session_lifetime(self, *, setup: bool) -> int:
+        # 仅 Mac 回环实例的正式登录延长，首次改密会话保持原期限。
+        return 7 * 24 * 60 * 60 if self.allow_local_password and not setup else self.lifetime
+
     def __init__(self, directory: Path, *, allow_local_password: bool = False):
         self.directory = directory
         self.password_path = directory / "login-password"
@@ -115,7 +119,8 @@ class ConsoleAuth:
                              if item[0] > now and item[1] == generation}
             if len(self.sessions) >= 64:
                 self.sessions.pop(next(iter(self.sessions)))
-            self.sessions[token] = (now + self.lifetime, generation)
+            ttl = self.session_lifetime(setup=bool(INITIAL_PASSWORD.fullmatch(expected)))
+            self.sessions[token] = (now + ttl, generation)
         return token
 
     def _session_state_locked(self, token):

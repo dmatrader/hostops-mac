@@ -28,12 +28,12 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
 import psutil
-from flask import Flask, g, has_request_context, jsonify, make_response, request
+from flask import Flask, g, has_request_context, jsonify, make_response, redirect, request
 
 from console_auth import ConsoleAuth
 
@@ -1151,11 +1151,17 @@ def _entry_path(proc, cmdline, cwd):
     return proc.exe() or ""
 
 
-def _process_entry_script(argv: list[str], cwd: str) -> str | None:
-    """只认解释器的入口文件，不把解释器本身、预加载项或业务参数当作入口。"""
+class _ProcessEntry(NamedTuple):
+    display_name: str | None = None
+    script: Path | None = None
+    is_collector: bool = False
+
+
+def _process_entry(argv: list[str], cwd: str) -> _ProcessEntry:
+    """从原始参数识别入口，只给脚本后的独立 collect 子命令加标签。"""
     python = _is_python_executable(argv[0])
     if not python and not _is_node_executable(argv[0]):
-        return None
+        return _ProcessEntry()
     i = 1
     while i < len(argv) and argv[i].startswith("-"):
         flag = argv[i]
@@ -1163,42 +1169,57 @@ def _process_entry_script(argv: list[str], cwd: str) -> str | None:
         if flag == "--":
             break
         if python:
+            if flag == "-m" and i < len(argv):
+                # 模块没有可确认的文件路径，只提供展示名，不参与工作区判断。
+                module = argv[i]
+                if module == "uvicorn" and i + 1 < len(argv) and ":" in argv[i + 1]:
+                    return _ProcessEntry(argv[i + 1])
+                return _ProcessEntry(".".join(module.split(".")[-2:]))
             if flag in {"-W", "-X", "--check-hash-based-pycs"}:
                 i += 1
             elif not (re.fullmatch(r"-[bBdEiIOPqsStuvx]+", flag) or flag.startswith(("-W", "-X"))):
-                return None  # -c、-m、标准输入或无法确定参数个数
+                return _ProcessEntry()  # -c、标准输入或无法确定参数个数
         elif flag in _RUNTIME_FLAGS_WITH_VALUE:
             i += 1
         elif flag not in {"--inspect", "--inspect-brk", "--enable-source-maps",
                           "--no-warnings", "--experimental-vm-modules"} and not (
                 flag.startswith("--") and "=" in flag and flag.split("=", 1)[0] not in {"--eval", "--print"}):
-            return None
+            return _ProcessEntry()
     if i >= len(argv) or not argv[i] or argv[i] == "-":
-        return None
+        return _ProcessEntry()
     entry = Path(argv[i])
     if not entry.is_absolute() and not cwd:
-        return None
+        return _ProcessEntry()
     try:
         path = (Path(cwd) / entry).resolve()
-        return str(path) if path.is_file() else None
+        if path.is_file():
+            return _ProcessEntry(path.name, path, i + 1 < len(argv) and argv[i + 1] == "collect")
     except (OSError, RuntimeError, ValueError):
-        return None
+        pass
+    return _ProcessEntry()
 
 
 def _proc_info(proc: psutil.Process, cmdline: list[str], *, include_all: bool) -> dict[str, Any] | None:
     try:
         with proc.oneshot():
             cwd = proc.cwd() or ""
-            script = _process_entry_script(cmdline, cwd)
+            entry = _process_entry(cmdline, cwd)
             if (not include_all and proc.pid != os.getpid()
-                    and not _in_scope_path(cwd) and not _in_scope_path(script)):
+                    and not _in_scope_path(cwd) and not _in_scope_path(entry.script)):
                 return None
             display_cmd, py_source = _format_cmdline_display(cmdline, proc)
+            try:
+                parent_pid = proc.ppid()
+            except (psutil.Error, OSError):
+                parent_pid = None
             return {
                 "pid": proc.pid,
+                "ppid": parent_pid,
                 "name": proc.name(),
                 "program": _program_display_name(cmdline, cwd),
-                "program_path": script or _entry_path(proc, cmdline, cwd),
+                "display_name": entry.display_name,
+                "is_collector": entry.is_collector,
+                "program_path": str(entry.script) if entry.script else _entry_path(proc, cmdline, cwd),
                 "cmdline": display_cmd,
                 "cmdline_raw": " ".join(cmdline),
                 "python_env": py_source,
@@ -2447,6 +2468,8 @@ def index():
 
 @app.get("/login")
 def login_page():
+    if console_auth.session_state(request.cookies.get(AUTH_COOKIE)) in ("active", "setup"):
+        return redirect("/")
     return LOGIN_PAGE
 
 
@@ -2462,8 +2485,9 @@ def api_login():
         return jsonify({"error": "本机口令文件不可用，请按进程控制台维护说明检查权限或重置口令"}), 503
     if token is None:
         return jsonify({"error": "密码错误"}), 401
-    resp = make_response(jsonify({"ok": True, "password_change_required": console_auth.session_state(token) == "setup"}))
-    resp.set_cookie(AUTH_COOKIE, token, max_age=console_auth.lifetime, httponly=True,
+    setup = console_auth.session_state(token) == "setup"
+    resp = make_response(jsonify({"ok": True, "password_change_required": setup}))
+    resp.set_cookie(AUTH_COOKIE, token, max_age=console_auth.session_lifetime(setup=setup), httponly=True,
                     secure=request.is_secure, samesite="Strict")
     return resp
 
@@ -3056,8 +3080,25 @@ tr:last-child td{border-bottom:none}
 .tabs{overflow-x:auto;white-space:nowrap}.tab-btn{flex-shrink:0}
 #panel-web table,#panel-processes table{table-layout:fixed;min-width:1080px}
 #panel-web th:last-child,#panel-processes th:last-child{width:280px}
-#panel-web th:nth-child(2),#panel-processes th:nth-child(3){width:clamp(130px,16vw,260px)}
+#panel-web th:nth-child(2){width:clamp(130px,16vw,260px)}
+#panel-processes table{--name-col:clamp(212px,28vw,288px);--path-col:clamp(130px,16vw,260px);min-width:calc(1100px + var(--name-col) + var(--path-col))}
+#panel-processes th:first-child{width:70px}
+#panel-processes th:nth-child(2){width:var(--name-col)}
+#panel-processes th:nth-child(3){width:var(--path-col)}
 #panel-processes th:nth-child(5){width:184px}
+#panel-processes th:nth-child(6){width:166px}
+#panel-processes th:nth-child(7){width:74px}
+#panel-processes th:nth-child(8){width:94px}
+#panel-processes th:nth-child(9){width:110px}
+.process-name{display:flex;align-items:center;gap:6px;height:20px;white-space:nowrap}
+.process-script{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.process-role{flex:none;background:#153d3d;color:#80e2cd;font:600 11px/16px -apple-system,BlinkMacSystemFont,sans-serif}
+.process-branch{flex:none;color:var(--muted)}
+.process-toggle{display:inline-flex;align-items:center;gap:3px;flex:none;height:22px;padding:0 6px;background:#233652;color:#add4ff;border:1px solid #34517a;border-radius:5px;font-size:11px;line-height:1}
+.process-toggle:hover{background:#304969}
+.process-toggle strong{min-width:3ch;text-align:right;font-variant-numeric:tabular-nums}
+.process-toggle::before{content:'▸';width:10px}
+.process-toggle[aria-expanded=true]::before{content:'▾'}
 #panel-web td,#panel-processes td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #panel-web td.toolbar,#panel-processes td.toolbar{display:table-cell}
 .cmd{max-width:360px;word-break:break-all;font-family:ui-monospace,Menlo,monospace;font-size:11px}
@@ -3144,7 +3185,7 @@ a.link:hover{text-decoration:underline}
     </tr></thead><tbody id="webBody"></tbody></table></div>
   </section>
   <section class="tab-panel" id="panel-processes" data-tab="processes">
-    <div class="panel-head"><h2>当前运行</h2><span class="muted">显示 Python 环境、CPU/内存 · 可加入快捷启动 / 重启</span></div>
+    <div class="panel-head"><h2>当前运行</h2><span class="muted">点击子进程数量展开或收起 · CPU 和内存按单个进程显示</span></div>
     <div class="table-wrap"><table><thead><tr>
       <th>PID</th><th>程序</th><th>程序路径</th><th class="sortable" data-sort="folder" onclick="toggleTableSort('processes','folder')">上层/父<span class="sort-ind" id="procSortFolder"></span></th><th>类型</th><th>访问</th><th>CPU</th><th>内存</th><th>启动</th><th>操作</th>
     </tr></thead><tbody id="procBody"></tbody></table></div>
@@ -3610,14 +3651,49 @@ async function refreshWebServices(){
     </tr>`).join('') || '<tr><td colspan="8" class="empty">暂无 Web 服务</td></tr>';
   setHtml(document.getElementById('webBody'), html);
 }
-async function refreshProcesses(){
-  const rows = sortTableRows(await api(scopedPath('/api/processes')), 'processes');
-  document.getElementById('badgeProc').textContent = rows.length;
+const expandedProcesses = new Set();
+const processKey = p => `${Number(p.pid)}:${Number(p.started)}`;
+let processSnapshot = [];
+function renderProcesses(){
+  const rows = sortTableRows(processSnapshot, 'processes');
+  const byPid = new Map(rows.map(p=>[p.pid, p]));
+  const children = new Map();
+  const roots = [];
+  for(const p of rows){
+    const parent = byPid.get(p.ppid);
+    if(!parent || parent===p || parent.started>p.started || p.is_self){
+      roots.push(p);
+      continue;
+    }
+    if(!children.has(parent.pid)) children.set(parent.pid, []);
+    children.get(parent.pid).push(p);
+  }
+  const live = new Set(rows.map(processKey));
+  for(const key of expandedProcesses) if(!live.has(key)) expandedProcesses.delete(key);
+  const visible = [];
+  function visit(p,depth){
+    const key = processKey(p);
+    const group = children.get(p.pid) || [];
+    const open = expandedProcesses.has(key);
+    visible.push({p,key,depth,count:group.length,open});
+    if(open) for(const child of group) visit(child,depth+1);
+  }
+  for(const root of roots) visit(root,0);
+  const badge = document.getElementById('badgeProc');
+  badge.textContent = visible.length;
+  badge.title = `当前显示 ${visible.length} 行，共 ${rows.length} 个进程`;
   updateTableSortHeaders();
-  const html = rows.map(p=>`
-    <tr data-key="${Number(p.pid)}:${Number(p.started)}">
+  const html = visible.map(({p,key,depth,count,open})=>`
+    <tr data-key="${key}">
       <td>${p.pid}</td>
-      <td class="prog-name" title="${esc(p.cmdline_raw||p.cmdline)}">${esc(p.program)}</td>
+      <td class="prog-name" title="${esc(p.cmdline_raw||p.cmdline)}">
+        <span class="process-name" style="padding-left:${Math.min(depth,3)*9}px">
+          ${depth ? `<span class="process-branch" title="父进程 PID ${Number(p.ppid)}">↳</span>` : ''}
+          <span class="process-script">${esc(p.display_name||p.program)}</span>
+          ${p.is_collector ? '<span class="tag process-role" title="collect">采集器</span>' : ''}
+          ${count ? `<button type="button" class="process-toggle" data-process-key="${key}" aria-expanded="${open}" title="${open?'收起':'展开'} PID ${p.pid} 的直接子进程"><strong>${count}</strong> 子进程</button>` : ''}
+        </span>
+      </td>
       <td>${pathCell(p)}</td>
       <td>${folderLabel(p)}</td>
       <td>${esc(p.kind)} ${envTag(p.python_env)}</td>
@@ -3628,6 +3704,19 @@ async function refreshProcesses(){
       <td class="toolbar">${rowToolbar(p)}</td>
     </tr>`).join('') || '<tr><td colspan="10" class="empty">无运行中的 Python/Node 进程</td></tr>';
   setHtml(document.getElementById('procBody'), html);
+}
+// layout-ok: 用户主动展开或收起，仅重绘当前快照，不发送进程控制请求。
+document.getElementById('procBody').addEventListener('click', event=>{
+  const button = event.target.closest('button[data-process-key]');
+  if(!button) return;
+  const key = button.dataset.processKey;
+  if(!expandedProcesses.delete(key)) expandedProcesses.add(key);
+  renderProcesses();
+  document.querySelector(`button[data-process-key="${key}"]`)?.focus({preventScroll:true});
+});
+async function refreshProcesses(){
+  processSnapshot = await api(scopedPath('/api/processes'));
+  renderProcesses();
 }
 async function refreshPorts(){
   const rows = sortTableRows(await api(scopedPath('/api/ports')), 'ports');

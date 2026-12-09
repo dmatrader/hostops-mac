@@ -13,6 +13,7 @@ class ProcessScopeTest(unittest.TestCase):
     def setUp(self):
         self.bin = "/Applications/Codex.app/Contents/Resources/cua_node/bin/"
         self.proc = MagicMock(pid=200, info={"name": "node"})
+        self.proc.ppid.return_value = 100
         self.proc.exe.return_value = self.bin + "node"
         self.parent = self.proc.parent.return_value
         self.parent.exe.return_value = self.bin + "node_repl"
@@ -69,6 +70,23 @@ class ProcessScopeTest(unittest.TestCase):
                 row, = rows(launch)
                 self.assertEqual((row["pid"], row["started"], row["program_path"]),
                                  (200, 1234567890.25, str(script)))
+                self.assertEqual(row["display_name"], script.name)
+                self.assertTrue(row["is_collector"])
+                self.assertEqual(row["ppid"], 100)
+                self.proc.ppid.side_effect = psutil.AccessDenied(200)
+                self.assertIsNone(rows(launch)[0]["ppid"])
+                self.proc.ppid.side_effect = None
+                self.assertTrue(rows(launch, all_flag=1)[0]["is_collector"])
+                dashboard, = rows(["python", script, "--port", "8766"], workspace)
+                self.assertEqual(dashboard["display_name"], row["display_name"])
+                self.assertFalse(dashboard["is_collector"])
+                self.assertTrue(rows(["python", "-X", "dev", script.relative_to(root),
+                                      "collect", "--once"], root)[0]["is_collector"])
+                for args in ([], ["--name", "collect"], ["serve", "collect"],
+                             ["collect-only"], ["collect --once"]):
+                    with self.subTest(args=args):
+                        self.assertFalse(rows(["python", script, *args])[0]["is_collector"])
+                self.assertFalse(rows(["python", "-m", "example", "collect"], workspace)[0]["is_collector"])
                 self.assertTrue(rows(["python", other], workspace))
                 self.assertTrue(rows(["python", "-X", "dev", script.relative_to(root)], root))
                 self.assertFalse(console._row_in_default_scope(row))  # 端口及 Web 页仍按 cwd
@@ -81,9 +99,20 @@ class ProcessScopeTest(unittest.TestCase):
                         self.assertTrue(rows(argv, all_flag=1))
                 self.proc.info["name"] = "node"
                 self.assertTrue(rows(["node", "--require", other, server]))
+                self.assertTrue(rows(["node", "--require", other, server, "collect"])[0]["is_collector"])
                 for argv in (["node", "--require", server, other], ["node", "-p", server],
                              ["node", "--eval=code", server], ["node", other, server]):
                     self.assertFalse(rows(argv))
+
+    def test_module_display_ignores_numeric_arguments_and_preserves_asgi_target(self):
+        runtime = "/opt/python/Contents/MacOS/Python"
+        entry = console._process_entry([runtime, "-B", "-m", "app.services.jobs.consumer", "50"], "/")
+        self.assertEqual(entry.display_name, "jobs.consumer")
+        self.assertIsNone(entry.script)
+        self.assertFalse(entry.is_collector)
+        server = console._process_entry([runtime, "-m", "uvicorn", "app.main:app", "--port", "8766"], "/")
+        self.assertEqual(server.display_name, "app.main:app")
+        self.assertIsNone(console._process_entry([runtime, "-c", "pass", "-m", "jobs"], "/").display_name)
 
     def test_keep_business_scripts_and_uncertain_processes(self):
         for args in (["node", "/project/kernel.js"], ["node", "/tmp/.tmpXYZ/server.js"],

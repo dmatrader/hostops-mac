@@ -33,6 +33,24 @@ class ConsoleLoginTests(unittest.TestCase):
         if not expected:
             self.assertEqual(client.get("/api/autostart").status_code, 401)
 
+    def test_local_session_expiry_matches_cookie_and_login_bookmark(self):
+        local = ConsoleAuth(self.auth.directory, allow_local_password=True)
+        with patch.object(console, "console_auth", local):
+            with patch("console_auth.time.monotonic", return_value=100):
+                token = self.login(self.client)
+            self.assertEqual(self.client.get_cookie(console.AUTH_COOKIE).max_age, 604800)
+            with patch("console_auth.time.monotonic", return_value=604899):
+                self.assertTrue(local.authenticated(token))
+                self.assertEqual(self.client.get("/login").location, "/")
+            with patch("console_auth.time.monotonic", return_value=604900):
+                self.assertFalse(local.authenticated(token))
+                self.assertEqual(self.client.get("/login").status_code, 200)
+            local.provision(rotate=True, first_login=True)
+            self.login(self.client)
+            self.assertEqual(self.client.get_cookie(console.AUTH_COOKIE).max_age, 43200)
+            self.assertEqual(self.client.get("/api/programs").status_code, 403)
+        self.assertEqual(self.auth.session_lifetime(setup=False), 43200)
+
     def test_unissued_cookie_and_wrong_password_do_not_authenticate(self):
         self.client.set_cookie(console.AUTH_COOKIE, "unissued-cookie")
         self.assert_private_meta(self.client, False)
