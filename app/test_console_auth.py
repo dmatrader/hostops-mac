@@ -12,6 +12,7 @@ from console_auth import ConsoleAuth
 
 class ConsoleLoginTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(console.app.config, SERVER_NAME=f"127.0.0.1:{console.PORT}"))
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.auth = ConsoleAuth(Path(root.name) / "private")
@@ -23,9 +24,12 @@ class ConsoleLoginTests(unittest.TestCase):
         password = self.auth.password_path.read_text()
         response = client.post("/api/login", json={"password": password})
         self.assertEqual(response.status_code, 200)
-        self.assertIn("HttpOnly", response.headers["Set-Cookie"])
-        self.assertIn("SameSite=Strict", response.headers["Set-Cookie"])
-        return client.get_cookie(console.AUTH_COOKIE).value
+        self.assertNotIn("Set-Cookie", response.headers)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        token = response.json["token"]
+        client.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + token
+        self.ttl = response.json["expires_in"]
+        return token
 
     def assert_private_meta(self, client, expected: bool):
         result = client.get("/api/meta").get_json()
@@ -33,37 +37,90 @@ class ConsoleLoginTests(unittest.TestCase):
         if not expected:
             self.assertEqual(client.get("/api/autostart").status_code, 401)
 
-    def test_local_session_expiry_matches_cookie_and_login_bookmark(self):
+    def test_local_session_expiry_matches_client_and_login_bookmark(self):
         local = ConsoleAuth(self.auth.directory, allow_local_password=True)
         with patch.object(console, "console_auth", local):
-            with patch("console_auth.time.monotonic", return_value=100):
+            with patch("console_auth.time.time", return_value=100):
                 token = self.login(self.client)
-            self.assertEqual(self.client.get_cookie(console.AUTH_COOKIE).max_age, 604800)
-            with patch("console_auth.time.monotonic", return_value=604899):
+            self.assertEqual(self.ttl, 604800)
+            with patch("console_auth.time.time", return_value=604899):
                 self.assertTrue(local.authenticated(token))
                 self.assertEqual(self.client.get("/login").location, "/")
-            with patch("console_auth.time.monotonic", return_value=604900):
+            with patch("console_auth.time.time", return_value=604900):
                 self.assertFalse(local.authenticated(token))
                 self.assertEqual(self.client.get("/login").status_code, 200)
             local.provision(rotate=True, first_login=True)
             self.login(self.client)
-            self.assertEqual(self.client.get_cookie(console.AUTH_COOKIE).max_age, 43200)
+            self.assertEqual(self.ttl, 43200)
             self.assertEqual(self.client.get("/api/programs").status_code, 403)
         self.assertEqual(self.auth.session_lifetime(setup=False), 43200)
 
+    def test_disk_sessions_bind_port_password_and_revoke_across_instances(self):
+        def fresh(port=8765):
+            return ConsoleAuth(self.auth.directory, allow_local_password=True, port=port)
+        a, b = fresh(), fresh()
+        password = a.password_path.read_text()
+        first, second = [a.login(password, None) for _ in range(2)]
+        payload = a.session_path.read_bytes()
+        self.assertEqual(stat.S_IMODE(a.session_path.stat().st_mode), 0o600)
+        for secret in (password, first, second):
+            self.assertNotIn(secret.encode(), payload)
+        with patch("console_auth.time.monotonic", return_value=0):
+            self.assertTrue(b.authenticated(first))
+        self.assertEqual(payload, a.session_path.read_bytes())
+        other = fresh(8766)
+        other.session_path.write_bytes(payload)
+        other.session_path.chmod(0o600)
+        self.assertFalse(other.authenticated(first))
+        b.logout(first)
+        self.assertFalse(a.authenticated(first))
+        self.assertTrue(fresh().authenticated(second))
+        a.provision(rotate=True, password="same-password")
+        self.assertFalse(b.authenticated(second))
+        token = a.login("same-password", None)
+        b.provision(rotate=True, password="same-password")
+        self.assertFalse(fresh().authenticated(token))
+
+    def test_unsafe_session_store_and_cross_origin_fail_closed(self):
+        auth = ConsoleAuth(self.auth.directory, allow_local_password=True)
+        with patch.object(console, "console_auth", auth):
+            token = self.login(self.client)
+            other = console.app.test_client()
+            other.set_cookie("apc_auth", token)
+            self.assert_private_meta(other, False)
+            response = self.client.get("/api/programs", headers={"Origin": "http://127.0.0.1:8766"})
+            self.assertEqual(response.status_code, 403)
+            with patch.dict(console.app.config, SERVER_NAME=None):
+                self.assertEqual(self.client.get("/api/programs", headers={"Host": "other.invalid:8765"}).status_code, 403)
+            auth.session_path.chmod(0o644)
+            self.assertFalse(auth.authenticated(token))
+            auth.session_path.unlink()
+            auth.session_path.symlink_to(auth.password_path)
+            self.assertFalse(auth.authenticated(token))
+            with self.assertRaises(OSError):
+                auth.login(auth.password_path.read_text(), None)
+
+    def test_setup_session_does_not_persist(self):
+        a = ConsoleAuth(self.auth.directory, allow_local_password=True)
+        a.provision(rotate=True, first_login=True)
+        token = a.login(a.password_path.read_text(), None)
+        self.assertEqual(a.session_state(token), "setup")
+        self.assertFalse(a.session_path.exists())
+        self.assertIsNone(ConsoleAuth(a.directory, allow_local_password=True).session_state(token))
+
     def test_unissued_cookie_and_wrong_password_do_not_authenticate(self):
-        self.client.set_cookie(console.AUTH_COOKIE, "unissued-cookie")
+        self.client.set_cookie("apc_auth", "unissued-cookie")
         self.assert_private_meta(self.client, False)
         self.assertEqual(self.client.post("/api/login", json={"password": "incorrect"}).status_code, 401)
         self.assert_private_meta(self.client, False)
 
-    def test_logout_revokes_replayed_cookie_without_ending_other_session(self):
+    def test_logout_revokes_replayed_token_without_ending_other_session(self):
         copied_token = self.login(self.client)
         other = console.app.test_client()
         self.assertNotEqual(self.login(other), copied_token)
         self.assert_private_meta(self.client, True)
         self.assertEqual(self.client.post("/api/logout").status_code, 200)
-        self.client.set_cookie(console.AUTH_COOKIE, copied_token)
+        self.client.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + copied_token
         self.assert_private_meta(self.client, False)
         self.assert_private_meta(other, True)
 
@@ -80,7 +137,7 @@ class ConsoleLoginTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/login", json={"password": old}).status_code, 401)
         token = self.login(self.client)
         with patch.object(console, "console_auth", ConsoleAuth(self.auth.directory)):
-            self.client.set_cookie(console.AUTH_COOKIE, token)
+            self.client.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + token
             self.assert_private_meta(self.client, False)
 
     def test_unsafe_missing_password_fails_closed(self):
@@ -154,6 +211,7 @@ class ConsoleLoginTests(unittest.TestCase):
 
 class FirstPasswordTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(console.app.config, SERVER_NAME=f"127.0.0.1:{console.PORT}"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.auth = ConsoleAuth(Path(tmp.name) / "auth", allow_local_password=True)
@@ -166,6 +224,7 @@ class FirstPasswordTests(unittest.TestCase):
         client = console.app.test_client()
         login = client.post("/api/login", json={"password": self.temp_password})
         self.assertTrue(login.json["password_change_required"])
+        client.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + login.json["token"]
         return client
 
     def test_all_management_routes_are_guarded(self):

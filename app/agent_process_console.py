@@ -33,7 +33,7 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 import psutil
-from flask import Flask, g, has_request_context, jsonify, make_response, redirect, request
+from flask import Flask, g, has_request_context, jsonify, redirect, request
 
 from console_auth import ConsoleAuth
 
@@ -61,9 +61,8 @@ SYS_NAME = os.uname().sysname
 HOST = (os.environ.get("AGENT_PROCESS_CONSOLE_HOST") or "127.0.0.1").strip()
 PORT = _env_int("HOSTOPS_PORT", 8765)
 PUBLIC_HOST = os.environ.get("AGENT_PROCESS_CONSOLE_PUBLIC_HOST", "").strip()
-AUTH_COOKIE = "apc_auth"
 console_auth = ConsoleAuth(Path(os.environ.get("HOSTOPS_AUTH_DIR", Path.home() / ".agent-process-console")),
-                           allow_local_password=SYS_NAME == "Darwin" and HOST in {"127.0.0.1", "::1"})
+                           port=PORT, allow_local_password=SYS_NAME == "Darwin" and HOST in {"127.0.0.1", "::1"})
 LAUNCHD_LABEL = os.environ.get("HOSTOPS_LAUNCH_LABEL", "com.user.agent-process-console")
 LAUNCHD_WATCHDOG_LABEL = LAUNCHD_LABEL + "-watchdog"
 MAC_LOG_DIR = Path(os.environ.get("HOSTOPS_MAC_LOG_DIR", Path.home() / "Library/Logs"))
@@ -158,28 +157,39 @@ _log_cleanup_lock = threading.Lock()
 _last_log_cleanup = 0.0
 
 
+def _session_token():
+    auth = request.headers.get("Authorization", "")
+    if re.fullmatch(r"Bearer [A-Za-z0-9_-]{43}", auth):
+        return auth[7:]
+    return None
+
+
 def _is_authenticated() -> bool:
-    return console_auth.authenticated(request.cookies.get(AUTH_COOKIE))
+    return console_auth.authenticated(_session_token())
 
 
-def _origin_allowed(origin: str) -> bool:
-    allowed = {
-        request.host_url.rstrip("/"),
-        f"http://localhost:{PORT}",
-        f"http://127.0.0.1:{PORT}",
-    }
-    return origin in allowed
+@app.after_request
+def _private_response(response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'; base-uri 'none'; connect-src 'self'; form-action 'self'; object-src 'none'"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @app.before_request
 def _guard_request_access():
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
-        origin = request.headers.get("Origin")
-        if origin and not _origin_allowed(origin):
-            return jsonify({"error": "blocked cross-origin local control request"}), 403
+    if HOST in {"127.0.0.1", "::1", "localhost"} and request.host not in {
+        f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"[::1]:{PORT}",
+    }:
+        return jsonify({"error": "invalid Host"}), 403
+    origin = request.headers.get("Origin")
+    if origin is not None and origin != request.host_url.rstrip("/"):
+        return jsonify({"error": "blocked cross-origin local control request"}), 403
     if request.path in ("/login", "/api/login", "/api/meta"):
         return None
-    state = console_auth.session_state(request.cookies.get(AUTH_COOKIE))
+    state = console_auth.session_state(_session_token())
     if state == "setup":
         if request.path in ("/api/first-password", "/api/logout"):
             return None
@@ -187,7 +197,7 @@ def _guard_request_access():
             return jsonify({"error": "请先设置正式密码", "password_change_required": True}), 403
         return FIRST_PASSWORD_PAGE, 200, {"Cache-Control": "no-store"}
     if state != "active":
-        if request.path.startswith("/api/"):
+        if request.path.startswith("/api/") or "Authorization" in request.headers:
             return jsonify({"error": "auth required"}), 401
         return LOGIN_PAGE
     return None
@@ -2468,7 +2478,7 @@ def index():
 
 @app.get("/login")
 def login_page():
-    if console_auth.session_state(request.cookies.get(AUTH_COOKIE)) in ("active", "setup"):
+    if console_auth.session_state(_session_token()) in ("active", "setup"):
         return redirect("/")
     return LOGIN_PAGE
 
@@ -2480,16 +2490,14 @@ def api_login():
     if not isinstance(password, str) or len(password) > 128:
         return jsonify({"error": "密码错误"}), 401
     try:
-        token = console_auth.login(password, request.cookies.get(AUTH_COOKIE))
+        token = console_auth.login(password, _session_token())
     except (OSError, ValueError):
         return jsonify({"error": "本机口令文件不可用，请按进程控制台维护说明检查权限或重置口令"}), 503
     if token is None:
         return jsonify({"error": "密码错误"}), 401
     setup = console_auth.session_state(token) == "setup"
-    resp = make_response(jsonify({"ok": True, "password_change_required": setup}))
-    resp.set_cookie(AUTH_COOKIE, token, max_age=console_auth.session_lifetime(setup=setup), httponly=True,
-                    secure=request.is_secure, samesite="Strict")
-    return resp
+    return jsonify({"ok": True, "password_change_required": setup, "token": token,
+                    "expires_in": console_auth.session_lifetime(setup=setup)})
 
 
 @app.post("/api/first-password")
@@ -2498,22 +2506,21 @@ def api_first_password():
     if not isinstance(body, dict) or body.get("password") != body.get("confirm"):
         return jsonify({"error": "两次密码输入必须一致"}), 400
     try:
-        console_auth.finish_first_login(request.cookies.get(AUTH_COOKIE), body.get("password"))
+        console_auth.finish_first_login(_session_token(), body.get("password"))
     except PermissionError:
         return jsonify({"error": "需要首次设置会话，请重新登录"}), 403
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    resp = make_response(jsonify({"ok": True}))
-    resp.delete_cookie(AUTH_COOKIE, httponly=True, secure=request.is_secure, samesite="Strict")
-    return resp
+    return jsonify({"ok": True})
 
 
 @app.post("/api/logout")
 def api_logout():
-    console_auth.logout(request.cookies.get(AUTH_COOKIE))
-    resp = make_response(jsonify({"ok": True}))
-    resp.delete_cookie(AUTH_COOKIE, httponly=True, secure=request.is_secure, samesite="Strict")
-    return resp
+    try:
+        console_auth.logout(_session_token())
+    except (OSError, ValueError):
+        return jsonify({"error": "无法撤销登录，请检查会话目录权限后重试"}), 503
+    return jsonify({"ok": True})
 
 
 # Disk observer is started only by the live console entry point, never on import.
@@ -2962,6 +2969,57 @@ button{width:100%;margin-top:14px;background:#1e3a5f;border:1px solid #2d5a8a;co
 .err{min-height:20px;margin-top:10px;color:#ffb4b4;font-size:12px}
 </style>"""
 
+# 浏览器按精确来源（含端口）保存不可导出密钥和密文。令牌只在内存中解密，
+# 只向同源接口主动发送，不写入 URL、Cookie、localStorage 或页面内容。
+SESSION_JS = r"""
+window.hostopsSession ||= (() => {
+  let token = '';
+  const db = new Promise((resolve,reject)=>{
+    const open = indexedDB.open('hostops-auth-v1',1);
+    open.onupgradeneeded = ()=>open.result.createObjectStore('sessions');
+    open.onsuccess = ()=>resolve(open.result);
+    open.onerror = ()=>reject(open.error);
+  });
+  async function storage(mode,action){
+    const store = await db;
+    return new Promise((resolve,reject)=>{
+      const tx = store.transaction('sessions',mode);
+      const op = action(tx.objectStore('sessions'));
+      tx.oncomplete = ()=>resolve(op.result);
+      tx.onabort = ()=>reject(tx.error);
+    });
+  }
+  async function save(value,ttl){
+    const key = await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(value));
+    await storage('readwrite',s=>s.put({key,iv,data,until:Date.now()+ttl*1000},'active'));
+    token = value;
+  }
+  async function clear(){
+    token = '';
+    await storage('readwrite',s=>s.delete('active'));
+  }
+  async function restore(){
+    const record = await storage('readonly',s=>s.get('active'));
+    if(!record) return false;
+    if(record.until <= Date.now()){await clear(); return false;}
+    const bytes = await crypto.subtle.decrypt({name:'AES-GCM',iv:record.iv},record.key,record.data);
+    token = new TextDecoder().decode(bytes);
+    return true;
+  }
+  function send(path,opts={}){
+    const url = new URL(path,location.href);
+    if(url.origin !== location.origin || !(url.pathname==='/' || url.pathname.startsWith('/api/')))
+      throw new Error('登录凭据仅限当前管理台');
+    const headers = new Headers(opts.headers);
+    if(token) headers.set('Authorization','Bearer '+token);
+    return fetch(url,{...opts,headers,credentials:'omit',mode:'same-origin',redirect:'error',cache:'no-store'});
+  }
+  return {save,clear,restore,send};
+})();
+"""
+
 LOGIN_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -2971,7 +3029,7 @@ LOGIN_PAGE = """<!DOCTYPE html>
 """ + AUTH_STYLE + """
 </head>
 <body>
-<form class="login" id="loginForm">
+<form class="login" id="loginForm" style="visibility:hidden">
   <h1>Agent 进程控制台</h1>
   <div class="muted">使用当前用户的本机口令登录。Mac 可在终端复制口令后粘贴到下方。<br><code>pbcopy &lt; ~/.agent-process-console/login-password</code></div>
   <label>密码</label>
@@ -2980,23 +3038,45 @@ LOGIN_PAGE = """<!DOCTYPE html>
   <div class="err" id="err"></div>
 </form>
 <script>
-document.getElementById('loginForm').addEventListener('submit', async e => {
+""" + SESSION_JS + """
+(async ()=>{
+  const form = document.getElementById('loginForm');
+  const err = document.getElementById('err');
+  async function enter(){
+    const page = await hostopsSession.send('/');
+    if(page.status===401){await hostopsSession.clear(); return false;}
+    if(!page.ok) throw new Error('管理台暂时不可用，请刷新重试');
+    const html = await page.text();
+    history.replaceState(null,'','/');
+    document.open();
+    document.write(html);
+    document.close();
+    return true;
+  }
+  try {
+    if(await hostopsSession.restore() && await enter()) return;
+  } catch(ex) { err.textContent = '无法恢复登录，请检查浏览器站点存储或刷新重试'; }
+  form.style.visibility='visible';
+  document.getElementById('password').focus();
+  form.addEventListener('submit', async e => {
   e.preventDefault();
   const err = document.getElementById('err');
   err.textContent = '';
   try {
-    const r = await fetch('/api/login', {
+    const r = await hostopsSession.send('/api/login', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({password:document.getElementById('password').value})
     });
     const j = await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(j.error || '登录失败');
-    location.replace('/');
+    await hostopsSession.save(j.token,j.expires_in);
+    if(!await enter()) err.textContent = '登录已失效，请重试';
   } catch(ex) {
     err.textContent = ex.message || '登录失败';
   }
-});
+  });
+})();
 </script>
 </body>
 </html>"""
@@ -3010,6 +3090,7 @@ FIRST_PASSWORD_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="
 <label for="confirm">确认新密码</label><input id="confirm" type="password" autocomplete="new-password" required maxlength="42">
 <button>保存并重新登录</button><div class="err" id="err" role="status"></div></form>
 <script>
+""" + SESSION_JS + """
 document.getElementById('setup').onsubmit = async event => {
   event.preventDefault();
   const err = document.getElementById('err');
@@ -3017,10 +3098,11 @@ document.getElementById('setup').onsubmit = async event => {
   const confirm = document.getElementById('confirm').value;
   if (password !== confirm) { err.textContent = '两次密码输入必须一致'; return; }
   try {
-    const r = await fetch('/api/first-password', {method:'POST', headers:{'Content-Type':'application/json'},
+    const r = await hostopsSession.send('/api/first-password', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({password, confirm})});
     if (r.status === 401 || r.status === 403) { location.replace('/login'); return; }
     if (!r.ok) throw new Error((await r.json()).error);
+    await hostopsSession.clear();
     location.replace('/login');
   } catch (error) { err.textContent = error.message; }
 };
@@ -3240,6 +3322,7 @@ a.link:hover{text-decoration:underline}
 </div>
 <div class="toast" id="toast"></div>
 <script>
+""" + SESSION_JS + """
 let activeTab = localStorage.getItem('apc_tab') || 'programs';
 let scopeAll = localStorage.getItem('apc_scope_all') === '1';
 const USE_PROJECT_VENV = __USE_PROJECT_VENV_JSON__;
@@ -3260,7 +3343,7 @@ const statusTag = s => {
   return `<span class="tag ${m[s]||'idle'}">${t[s]||s}</span>`;
 };
 async function api(path, opts={}) {
-  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  const r = await hostopsSession.send(path, {headers:{'Content-Type':'application/json'}, ...opts});
   const j = await r.json().catch(()=>({}));
   if (r.status === 401) {
     location.replace('/login');
@@ -3835,8 +3918,11 @@ function updateHostLabel(){
   el.textContent = host ? `公网 ${host}:__PORT__ · PID __SELF_PID__` : `本机端口 __PORT__ · PID __SELF_PID__`;
 }
 async function logout(){
-  try { await api('/api/logout', {method:'POST'}); } catch(_e) {}
-  location.replace('/login');
+  try {
+    await api('/api/logout', {method:'POST'});
+    await hostopsSession.clear();
+    location.replace('/login');
+  } catch(error) { toast('退出未完成，请重试：'+error.message); }
 }
 function autostartText(s){
   if(!s.supported) return '当前平台不支持 launchd 开机启动。';
@@ -3894,7 +3980,7 @@ async function restartSelf(){
     const timer = setInterval(async ()=>{
       n += 1;
       try {
-        const r = await fetch('/?t='+Date.now(), {cache:'no-store'});
+        const r = await hostopsSession.send('/?t='+Date.now(), {cache:'no-store'});
         if(r.ok){
           const html = await r.text();
           if(html.includes('tab-btn')){

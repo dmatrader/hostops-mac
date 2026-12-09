@@ -1,9 +1,11 @@
-"""本机控制台的私有口令和仅本进程有效的登录会话。"""
+"""本机控制台的私有口令和按管理端口隔离的登录会话。"""
 
 from contextlib import contextmanager
 import fcntl
 import hashlib
 import hmac
+import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,11 +27,12 @@ class ConsoleAuth:
         # 仅 Mac 回环实例的正式登录延长，首次改密会话保持原期限。
         return 7 * 24 * 60 * 60 if self.allow_local_password and not setup else self.lifetime
 
-    def __init__(self, directory: Path, *, allow_local_password: bool = False):
+    def __init__(self, directory: Path, *, allow_local_password: bool = False, port: int = 8765):
         self.directory = directory
         self.password_path = directory / "login-password"
         self.allow_local_password = allow_local_password
-        self.sessions: dict[str, tuple[float, bytes]] = {}
+        self.session_path = directory / f"sessions-v1-{int(port)}.json"
+        self.sessions: dict[str, float] = {}
         self.lock = threading.Lock()
 
     def _check_directory(self):
@@ -107,38 +110,82 @@ class ConsoleAuth:
         finally:
             Path(name).unlink(missing_ok=True)
 
+    def _read_sessions(self) -> dict[str, float]:
+        """写入由目录锁和原子替换保护。每次读取有界快照，跨进程撤销立即生效。"""
+        try:
+            fd = os.open(self.session_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size > 16384):
+                raise PermissionError("会话文件必须是当前用户私有的普通文件")
+            data = json.loads(stream.read(16385))
+        if not isinstance(data, dict) or len(data) > 64 or not all(
+                re.fullmatch(r"[a-f0-9]{64}", key) and isinstance(expiry, (int, float))
+                and math.isfinite(expiry) for key, expiry in data.items()):
+            raise ValueError("会话文件格式无效")
+        return data
+
+    def _save_sessions(self, data):
+        fd, name = tempfile.mkstemp(dir=self.directory, prefix=".session-")
+        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump(data, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.session_path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    def _digest(self, token, generation):
+        # 仅存放与端口、口令版本绑定的摘要，重设为相同密码也会更换版本。
+        return hmac.digest(generation, (self.session_path.name + ":" + token).encode(), "sha256").hex()
+
     def login(self, password: str, previous: str | None) -> str | None:
-        expected, generation = self._read_credential()
-        if not hmac.compare_digest(password.encode("utf-8"), expected):
-            return None
-        now = time.monotonic()
-        token = secrets.token_urlsafe(32)
-        with self.lock:
-            self.sessions.pop(previous, None)
-            self.sessions = {key: item for key, item in self.sessions.items()
-                             if item[0] > now and item[1] == generation}
-            if len(self.sessions) >= 64:
-                self.sessions.pop(next(iter(self.sessions)))
-            ttl = self.session_lifetime(setup=bool(INITIAL_PASSWORD.fullmatch(expected)))
-            self.sessions[token] = (now + ttl, generation)
-        return token
+        with self._credential_lock(), self.lock:
+            expected, generation = self._read_credential()
+            if not hmac.compare_digest(password.encode("utf-8"), expected):
+                return None
+            setup = bool(INITIAL_PASSWORD.fullmatch(expected))
+            persistent = self.allow_local_password and not setup
+            now = time.time() if persistent else time.monotonic()
+            records = self._read_sessions() if persistent else self.sessions
+            if previous:
+                records.pop(self._digest(previous, generation), None)
+            records = {k: expiry for k, expiry in records.items() if expiry > now}
+            if len(records) >= 64:
+                records.pop(min(records, key=records.get))
+            token = secrets.token_urlsafe(32)
+            records[self._digest(token, generation)] = now + self.session_lifetime(setup=setup)
+            if persistent:
+                self._save_sessions(records)
+            else:
+                self.sessions = records
+            return token
 
     def _session_state_locked(self, token):
-        item = self.sessions.get(token)
-        if item is None:
+        if not token or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", token):
             return None
-        try:
-            value, generation = self._read_credential()
-            if item[0] > time.monotonic() and hmac.compare_digest(item[1], generation):
-                return "setup" if INITIAL_PASSWORD.fullmatch(value) else "active"
-        except (OSError, ValueError):
-            pass
-        self.sessions.pop(token, None)
+        value, generation = self._read_credential()
+        setup = bool(INITIAL_PASSWORD.fullmatch(value))
+        persistent = self.allow_local_password and not setup
+        records = self._read_sessions() if persistent else self.sessions
+        now = time.time() if persistent else time.monotonic()
+        expiry = records.get(self._digest(token, generation), 0)
+        if now < expiry <= now + self.session_lifetime(setup=setup):
+            return "setup" if setup else "active"
         return None
 
     def session_state(self, token):
-        with self.lock:
-            return self._session_state_locked(token)
+        if not token:
+            return None
+        try:
+            with self.lock:
+                return self._session_state_locked(token)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return None
 
     def authenticated(self, token: str | None) -> bool:
         return self.session_state(token) == "active"
@@ -155,5 +202,12 @@ class ConsoleAuth:
             self.sessions.clear()
 
     def logout(self, token: str | None):
-        with self.lock:
-            self.sessions.pop(token, None)
+        with self._credential_lock(), self.lock:
+            value, generation = self._read_credential()
+            key = self._digest(token, generation)
+            if self.allow_local_password and not INITIAL_PASSWORD.fullmatch(value):
+                records = self._read_sessions()
+                if records.pop(key, None) is not None:
+                    self._save_sessions(records)
+            else:
+                self.sessions.pop(key, None)
