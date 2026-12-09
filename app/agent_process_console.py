@@ -1190,13 +1190,49 @@ def _scan_process_kind(proc_name: str, cmd_parts: list[str]) -> str | None:
     return None
 
 
-def _scan_processes() -> list[dict[str, Any]]:
+def _is_codex_repl_helper(proc: psutil.Process, argv: list[str]) -> bool:
+    """Only hide temporary REPL entry points with a confirmed Codex runtime and parent."""
+    script = _script_after_runtime(argv, 0)
+    if not script or script.name not in {"kernel.js", "trusted-worker.js"}:
+        return False
+    if not script.is_absolute() or not script.parent.name.startswith(".tmp"):
+        return False
+    try:
+        runtime = Path(proc.exe())
+        if not _is_node_executable(str(runtime)):
+            return False
+        resources = next((p for p in runtime.parents if p.name == "Resources"
+                          and p.parent.name == "Contents"
+                          and p.parent.parent.name in {"Codex.app", "ChatGPT.app"}), None)
+        if resources is None:
+            return False
+        parent = proc.parent()
+        if parent is None:
+            return False
+        parent_exe = Path(parent.exe())
+        # A worker may be spawned by its sibling kernel instead of node_repl directly.
+        if script.name == "trusted-worker.js" and parent_exe == runtime:
+            if _script_after_runtime(parent.cmdline(), 0) != script.with_name("kernel.js"):
+                return False
+            parent = parent.parent()
+            if parent is None:
+                return False
+            parent_exe = Path(parent.exe())
+        return parent_exe.name == "node_repl" and parent_exe.is_relative_to(resources)
+    except (psutil.Error, OSError, SystemError):
+        # Missing ancestry is insufficient evidence to hide a project.
+        return False
+
+
+def _scan_processes(*, include_all: bool = True) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             cmd_parts = proc.cmdline()
             kind = _scan_process_kind(proc.info.get("name") or "", cmd_parts)
             if not kind:
+                continue
+            if not include_all and kind == "node" and _is_codex_repl_helper(proc, cmd_parts):
                 continue
             info = _proc_info(proc)
             if info:
@@ -2508,14 +2544,15 @@ def api_autostart_uninstall():
 @app.get("/api/processes")
 def api_processes():
     ports = _display_ports()
-    procs = _scan_processes()
+    include_all = _include_all_scope()
+    procs = _scan_processes(include_all=include_all)
     for p in procs:
         cmd = p.get("cmdline") or p.get("cmdline_raw") or ""
         urls = _merge_web_urls(p["pid"], ports, cmd)
         p["web_urls"] = urls
         p["web_url"] = urls[0] if urls else None
     _mark_self(procs)
-    if not _include_all_scope():
+    if not include_all:
         procs = [p for p in procs if _row_in_default_scope(p)]
     return jsonify(procs)
 
