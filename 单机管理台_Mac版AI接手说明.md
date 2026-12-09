@@ -2,6 +2,58 @@
 
 HostOps 在当前 macOS 登录用户下管理项目登记、进程、端口、Web 入口、持续运行和已配置的外置盘。管理页面默认位于 http://127.0.0.1:8765/ 。每台电脑有自己的项目、状态和密码。
 
+## 升级 HostOps
+
+已安装的 Mac 上，用户说「升级 HostOps」即按本节完成本机原地升级、验收和结果回报。默认仓库为 [dmatrader/hostops-mac](https://github.com/dmatrader/hostops-mac)，默认目标为最新正式版。用户指定版本时以指定标签为准。包内 `ai-guide` 反映打包时的说明，执行前先读[仓库当前入口](https://github.com/dmatrader/hostops-mac/blob/main/AGENTS.md)和本机适用的用户级、工作区约束。
+
+### 1. 确认实例，记录升级前状态
+
+使用当前图形登录用户。默认安装根目录如下。若本机约定使用其他目录，先从登记或 LaunchAgent 的 `ProgramArguments` 核实实际 `--root`。找不到安装、多个实例归属不清或已切回旧入口时，先查明情况，避免误装第二套。
+
+```sh
+set -eu
+root="$HOME/Library/Application Support/HostOps"
+installed_py=$(plutil -extract python raw "$root/install.json")
+port=$(plutil -extract port raw "$root/install.json")
+"$installed_py" "$root/current/hostops.pyz" --root "$root" status
+"$installed_py" -c 'import sys, flask, psutil; print(sys.executable, sys.prefix)'
+lsof -nP -iTCP:"$port" -sTCP:LISTEN
+```
+
+- 核对监听者、LaunchAgent、当前版本指纹和原访问地址（默认 `http://127.0.0.1:8765/`）。沿用 `install.json` 中的解释器、工作区、端口、状态和认证目录。共享 venv 与专用 venv 均可直接升级。
+- 在本机留存对照信息。核对 `state` 目录下的 `.agent_process_console.json`、登录文件和配置是否有变化。若存在 `local_profile`，检查文件与登记的 SHA-256 相符，保留本机扩展及其绑定。口令、凭据摘要、Cookie 和完整命令行只在本机处理，不写入聊天或交接报告。
+- 通过已授权的本机登录会话核对「快捷启动」或 `/api/programs`。按项目 ID 记录登记、持续运行开关、运行状态和正在运行的业务 PID、进程创建时间。同步记录需要保持运行的未登记业务。管理台自身会随升级重启，单独记录。
+
+### 2. 核验正式包并切换
+
+在同一终端执行下方[下载和核验](#下载和核验)的命令。核对包版本与标签一致，将安装包 SHA-256 的前 16 位与版本号组合为目标指纹 `版本号-摘要前16位`。已是同一指纹时直接验收，保留现有回滚目标。若本机版本更新、同版本摘要不同或校验失败，先查明来源。只有确认需要升级时才执行：
+
+```sh
+"$installed_py" "$pkg" --root "$root" upgrade
+"$installed_py" "$root/current/hostops.pyz" --root "$root" status
+```
+
+通过安装器只切换管理台。保留原有项目和运行环境，避免重装、重设密码、切换解释器或启停业务。升级完成后管理台可能要求重新登录。
+
+### 3. 在原地址验收
+
+1. 确认 `status` 返回 `ready` 和目标指纹，在原端口打开页面并确认可登录。核对管理台 PID 对应的「类型」与实际 Python 前缀一致，具体标签见[进程显示与托管](#进程显示与托管)。
+2. 逐项对比登记、持续运行状态、原有业务 PID 与创建时间，并复核配置、登录文件及本机扩展。遇到差异先排查，保留正在运行的业务现场。
+3. 在「进程」页检查正常工作区项目仍可见。若有已确认的 Codex 辅助进程，核对默认隐藏、勾选「显示全部」后可见，再恢复原显示选项。没有样本时注明未实测。对未登记业务只检查可见性和「加入快捷启动」入口，实际导入测试使用隔离实例。
+4. 实际发生切换时，核对 `$root/previous` 指向升级前的版本目录名，确认 `$root/releases/<原版本目录名>/hostops.pyz` 的版本、SHA-256 前缀和解包文件与包内 `app/` 对应。正常验收只读检查回滚目标。
+5. 回报升级前后版本、原地址、解释器类型、登记数、持续运行数、业务进程是否保持、本机扩展状态、回滚目标及未验证项。缺少登录会话时如实标明登录后项目的核验范围。
+
+### 4. 失败恢复
+
+切换或就绪检查失败时，先查 `current` 和 `status`。安装器会尝试恢复原版本，已恢复时直接复验。若新版已切入且确认管理台出现回归，仅在 `previous` 已核实指向升级前版本时执行一次：
+
+```sh
+"$installed_py" "$root/current/hostops.pyz" --root "$root" rollback
+"$installed_py" "$root/current/hostops.pyz" --root "$root" status
+```
+
+复核原地址、原版本和业务状态，记录失败原因。回滚会交换当前和上一版本，再次执行会切回另一版。仅从旧启动项迁入的机器另有 `restore-legacy`，用于恢复原启动入口。
+
 ## 用 Codex 安装
 
 可以把下面一段话交给新 Mac 上的 Codex。
@@ -15,22 +67,25 @@ HostOps 在当前 macOS 登录用户下管理项目登记、进程、端口、We
 ```sh
 set -eu
 repo=https://github.com/dmatrader/hostops-mac
+# 指定版本时用 tag=vX.Y.Z 代替下面两行。
 tag=$(curl -q -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
 tag=${tag##*/}
+printf '%s\n' "$tag" | grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+$' || exit 1
 pkg="hostops-${tag#v}-mac.pyz"
 stage=$(mktemp -d)
 cd "$stage"
 curl -q -fsSLO "$repo/releases/download/$tag/$pkg"
 curl -q -fsSLO "$repo/releases/download/$tag/SHA256SUMS"
-shasum -a 256 -c SHA256SUMS
-python3 "$pkg" --version
+shasum -a 256 "$pkg" > downloaded.sha256
+grep -Fx -f downloaded.sha256 SHA256SUMS || exit 1
+test "$("${installed_py:-python3}" "$pkg" --version)" = "HostOps ${tag#v}" || exit 1
 ```
 
 ## 首次安装
 
 先读本机适用的用户级、目标工作区的 `AGENTS.md` 及其引用的环境约定，确认实际工作区和共享 venv 的绝对路径。从本机和目标工作区读取这些规则。临时下载目录仅用于存放制品。环境路径以本机约定为准，不能只凭当前终端的 `python3` 或是否已激活 venv 作判断。
 
-默认安装目录为 `~/Library/Application Support/HostOps`。先检查其 `install.json`，同时核对本机登记的自定义安装位置。已有安装转到下文「升级、切回和交接」。用 `lsof -nP -iTCP:8765 -sTCP:LISTEN` 检查端口，有监听者时先核对归属。以下示例适用于首次安装且 8765 空闲，使用前将工作区和解释器换成本机确认的绝对路径。
+默认安装目录为 `~/Library/Application Support/HostOps`。先检查其 `install.json`，同时核对本机登记的自定义安装位置。已有安装按[升级 HostOps](#升级-hostops)执行。用 `lsof -nP -iTCP:8765 -sTCP:LISTEN` 检查端口，有监听者时先核对归属。以下示例适用于首次安装且 8765 空闲，使用前将工作区和解释器换成本机确认的绝对路径。
 
 ### 已有统一工作区 venv
 
@@ -79,14 +134,15 @@ installed_py=$(plutil -extract python raw "$root/install.json")
 
 从「快捷启动」登记项目，也可以从运行中的进程导入。普通项目开启「持续运行」会启动或接管，关闭开关会解除托管，点击「停止」会同时解除托管并停止项目。
 
-「进程」页默认显示管理台自身和工作区内的 Python、Node 项目。已确认属于 Codex 的临时 Node REPL 辅助进程可在「显示全部」中查看。未登记的程序也可从进程列表导入；出现在列表中不会自动开启持续运行。
+## 进程显示与托管
+
+「进程」页默认显示管理台自身和工作区内的 Python、Node 项目。已确认属于 Codex 的临时 Node REPL 辅助进程可在「显示全部」中查看。用户启动的未登记程序可以从进程列表导入。只有明确开启「持续运行」的项目才由管理台持续托管。
+
+「显示全部」用于排查 CPU、内存及端口占用。Codex 自行管理临时辅助进程的生命周期。验收时只观察这些进程，避免将其登记、重启或加入持续运行。识别依据包括临时脚本位置、Node 运行时来源和父进程链。同名业务脚本和归属不确定的工作区程序仍应可见。
 
 进程列表的「类型」同时显示运行时和环境。HostOps 安装目录下的专属环境显示「HostOps 专用 venv」，工作区的 `venv` 显示「工作区 venv」，其他项目虚拟环境显示「项目 venv」，基础解释器显示「系统 Python」。管理台自身按实际运行的 Python 前缀识别，已有安装升级时沿用其解释器。
 
-## 升级、切回和交接
+## 本机扩展与制品构建
 
-- 安装位置默认为 `~/Library/Application Support/HostOps`。从 `install.json` 查工作区、端口、状态目录和 launchd 标签。自定义位置在命令前指定 `--root "/安装目录"`。
-- 使用新包执行 `python3 "$pkg" upgrade`，然后运行 `python3 "$pkg" status`。更新沿用原登记、持续运行策略和登录口令。维护前后核对项目 ID、开关、运行 PID 和进程创建时间。
-- 已升级的机器用 `python3 "$root/current/hostops.pyz" rollback` 切回前一安装版本，再执行 `status`。自旧启动项迁入的机器还可执行 `restore-legacy` 恢复原启动入口，用 `migrate` 重新接回。
 - 特殊项目的生命周期规则可以通过该机受信任的 Python 扩展提供。扩展具有当前用户的权限。只在已核实来源的机器配置 `install.json` 中的 `local_profile`，包含本地绝对路径 `path` 与审核后文件的 `sha256`。有本地定制的旧安装应先备份配置并验证扩展。全新安装无需此项。
 - 构建正式包使用 `python3 build.py`，需要可用的 Swift 编译器和 macOS SDK。构建仅收录源码白名单，输出到 dist。保持机器配置、扩展、登录文件、运行数据和日志在仓库之外。
