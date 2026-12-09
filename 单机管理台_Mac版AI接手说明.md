@@ -26,10 +26,10 @@ lsof -nP -iTCP:"$port" -sTCP:LISTEN
 
 ### 2. 核验正式包并切换
 
-在同一终端执行下方[下载和核验](#下载和核验)的命令。核对包版本与标签一致，将安装包 SHA-256 的前 16 位与版本号组合为目标指纹 `版本号-摘要前16位`。已是同一指纹时直接验收，保留现有回滚目标。若本机版本更新、同版本摘要不同或校验失败，先查明来源。只有确认需要升级时才执行：
+在同一终端执行下方[下载和核验](#下载和核验)的命令。核对包版本与标签一致，将安装包 SHA-256 的前 16 位与版本号组合为目标指纹 `版本号-摘要前16位`。已是同一指纹且登记完整时直接验收。若只需补齐登记，可用同一制品再次执行带登记选项的 upgrade，当前版本及回滚指针保持原值。若本机版本更新、同版本摘要不同或校验失败，先查明来源。以下示例按用户选择使用 Codex 全局登记（v1.2.0 起），详见[Codex 全局登记](#codex-全局登记)。
 
 ```sh
-"$installed_py" "$pkg" --root "$root" upgrade
+"$installed_py" "$pkg" --root "$root" upgrade --register-codex
 "$installed_py" "$root/current/hostops.pyz" --root "$root" status
 ```
 
@@ -41,7 +41,8 @@ lsof -nP -iTCP:"$port" -sTCP:LISTEN
 2. 逐项对比登记、持续运行状态、原有业务 PID 与创建时间，并复核配置、登录文件及本机扩展。遇到差异先排查，保留正在运行的业务现场。
 3. 在「进程」页检查正常工作区项目仍可见。若有已确认的 Codex 辅助进程，核对默认隐藏、勾选「显示全部」后可见，再恢复原显示选项。没有样本时注明未实测。对未登记业务只检查可见性和「加入快捷启动」入口，实际导入测试使用隔离实例。
 4. 实际发生切换时，核对 `$root/previous` 指向升级前的版本目录名，确认 `$root/releases/<原版本目录名>/hostops.pyz` 的版本、SHA-256 前缀和解包文件与包内 `app/` 对应。正常验收只读检查回滚目标。
-5. 回报升级前后版本、原地址、解释器类型、登记数、持续运行数、业务进程是否保持、本机扩展状态、回滚目标及未验证项。缺少登录会话时如实标明登录后项目的核验范围。
+5. 对启用 Codex 登记的机器，按下节核验全局规则和安装目录。
+6. 回报升级前后版本、原地址、解释器类型、登记数、持续运行数、业务进程是否保持、本机扩展状态、回滚目标及未验证项。缺少登录会话时如实标明登录后项目的核验范围。
 
 ### 4. 失败恢复
 
@@ -54,11 +55,20 @@ lsof -nP -iTCP:"$port" -sTCP:LISTEN
 
 复核原地址、原版本和业务状态，记录失败原因。回滚会交换当前和上一版本，再次执行会切回另一版。仅从旧启动项迁入的机器另有 `restore-legacy`，用于恢复原启动入口。
 
+## Codex 全局登记
+
+v1.2.0 起，`install`、`upgrade` 和 `migrate` 支持 `--register-codex`。请先说明写入位置及用途。用 Codex 代办且希望以后直接说「升级 HostOps」时，按下方示例加此选项。仅安装管理台时省略该选项。已启用的实例会在后续升级时复查并补齐登记。
+
+- 安装器在当前用户的 `CODEX_HOME`（默认 `~/.codex`）中优先选择非空的 `AGENTS.override.md`，否则选择 `AGENTS.md`。仅追加带有本实例标记的维护说明，包含安装根目录、官方仓库和手册位置。既有规则与项目文件保留。
+- 验收时核对安装器输出的文件路径、该实例唯一的一对 `HostOps Mac` 起止标记、实际安装根目录和官方仓库。确认去除新增段后原文逐字节一致。新开 Codex 对话后可询问「本机 HostOps 从哪个仓库升级？只读核对」。全局规则的加载受 Codex 实际用户、指令长度限制和工作区规则影响。
+- 安装根目录的 `.codex-registration.json` 记录所用 Codex 目录。若登记报错，先运行 `status` 判断管理台是否已切换。遇到手动改过的标记段、符号链接或权限异常，请先核对原文件，保留用户内容。修复后使用相同版本的安装包重试 `upgrade --register-codex`。
+- 用户明确要求卸载时，用支持登记的安装器执行 `uninstall`，只清理该安装实例的登记段。若已回滚到 v1.2.0 以前，卸载时使用经核验的支持登记的新版安装包并传入原 `--root`。
+
 ## 用 Codex 安装
 
 可以把下面一段话交给新 Mac 上的 Codex。
 
-> 请从 https://github.com/dmatrader/hostops-mac 安装正式版。先读本机和工作区的 Python 环境约定，再读公开仓库当前的 AGENTS.md 和安装手册；有统一工作区 venv 就核对依赖并用它安装，没有共享 venv 才创建 HostOps 专用环境。核验同一标签的 SHA-256，保留已有安装配置，最后核对本机地址、版本和实际解释器。首次密码由我设置。
+> 请从 https://github.com/dmatrader/hostops-mac 安装正式版。先读本机和工作区的 Python 环境约定，再读公开仓库当前的 AGENTS.md 和安装手册；有统一工作区 venv 就核对依赖并用它安装，没有共享 venv 才创建 HostOps 专用环境。核验同一标签的 SHA-256，保留已有安装配置，用 --register-codex 补齐本机全局维护入口并核对原规则，最后核对本机地址、版本和实际解释器。首次密码由我设置。
 
 ## 下载和核验
 
@@ -101,7 +111,7 @@ py="/共享venv的实际路径/bin/python"
 若缺依赖，按本机的锁文件或依赖管理约定在**同一个共享 venv** 中补齐，再复查。使用 pip 管理且约束兼容时，可执行 `"$py" -m pip install "Flask>=3,<4" "psutil>=6,<8"`。如果约定的环境缺失、版本不兼容或与其他项目的依赖冲突，先定位并按本机规则解决，保留现有项目的依赖约束。通过检查后，在下载目录用刚核实的同一个解释器安装：
 
 ```sh
-"$py" "$pkg" install --workspace "$workspace"
+"$py" "$pkg" install --workspace "$workspace" --register-codex
 ```
 
 ### 已确认没有共享 venv
@@ -115,7 +125,7 @@ bootstrap=$(mktemp -d)
   unset PYTHONPATH PYTHONHOME
   python3 -c 'import sys; assert sys.version_info >= (3, 11)' &&
     python3 -m venv --without-pip "$bootstrap/venv" &&
-    "$bootstrap/venv/bin/python" "$pkg" install --workspace "$workspace"
+    "$bootstrap/venv/bin/python" "$pkg" install --workspace "$workspace" --register-codex
 )
 ```
 
@@ -128,7 +138,7 @@ installed_py=$(plutil -extract python raw "$root/install.json")
 "$installed_py" "$root/current/hostops.pyz" status
 ```
 
-核对 `sys.prefix`：共享安装应指向本机约定的 venv，专用安装应指向 `$root/python`。若工作区通过符号链接引用同一环境，以环境目录的实际路径为准。两种方式都核对 8765 的就绪版本，登录后再查看管理台自身的进程标签。自定义安装根时，上述路径和命令的 `--root` 都应对应同一位置。确认专用环境就绪后可移除本次新建的 `$bootstrap` 临时目录。
+核对 `sys.prefix`：共享安装应指向本机约定的 venv，专用安装应指向 `$root/python`。若工作区通过符号链接引用同一环境，以环境目录的实际路径为准。两种方式都核对 8765 的就绪版本，登录后再查看管理台自身的进程标签。自定义安装根时，上述路径和命令的 `--root` 都应对应同一位置。使用登记选项时，按[Codex 全局登记](#codex-全局登记)检查全局文件。确认专用环境就绪后可移除本次新建的 `$bootstrap` 临时目录。
 
 在浏览器打开 http://127.0.0.1:8765/ 。初装使用本机随机临时口令。由用户按照登录页的 pbcopy 命令复制，登录后设置 12 至 42 位非空格可打印 ASCII 字符的新密码，再重新登录。改密前管理接口受限，改密会撤销临时口令及已有会话。Codex 只报告步骤和状态，不往聊天或日志输出密码。
 

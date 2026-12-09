@@ -8,7 +8,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 HERE = Path(__file__).resolve().parent
 MAC = HERE / "app"
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 
 
 def mac_watcher():
@@ -32,6 +32,7 @@ def mac_watcher():
 def build(out):
     members = {"__main__.py": (HERE / "hostops.py").read_bytes(),
                "version": VERSION.encode(), "platform": b"mac",
+               "codex_registration.py": (HERE / "codex_registration.py").read_bytes(),
                "migrate.py": (HERE / "migrate.py").read_bytes(),
                "app/disk_event_watcher": mac_watcher()}
     for name in ("agent_process_console.py", "console_auth.py", "disk_monitor.py",

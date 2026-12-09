@@ -479,7 +479,12 @@ def main():
     parser.add_argument("--mac-auth", type=Path)
     parser.add_argument("--unit")
     parser.add_argument("--legacy-label")
+    if MAC:
+        parser.add_argument("--register-codex", action="store_true",
+                            help="为本机 Codex 登记 HostOps 维护入口（install、upgrade、migrate）")
     args = parser.parse_args()
+    if MAC and args.register_codex and args.command not in ("install", "upgrade", "migrate"):
+        parser.error("--register-codex 仅用于 install、upgrade 或 migrate")
     if args.command == "ai-guide":
         with ZipFile(sys.argv[0]) as archive:
             print(archive.read("app/单机管理台_Mac版AI接手说明.md").decode(), end="")
@@ -589,12 +594,12 @@ def main():
                 enable(root)
                 ready(root)
                 print("已使用原登记和配置重新安装", release.name)
-                return
-            if MAC and config(root).get("legacy") and not config(root).get("local_profile"):
-                with ZipFile(current(root) / "hostops.pyz") as installed:
-                    if b"HOSTOPS_LOCAL_PROFILE" not in installed.read("__main__.py"):
-                        raise ValueError("迁入的旧实例需要先核对并绑定本机扩展")
-            switch(root, unpack(root))
+            else:
+                if MAC and config(root).get("legacy") and not config(root).get("local_profile"):
+                    with ZipFile(current(root) / "hostops.pyz") as installed:
+                        if b"HOSTOPS_LOCAL_PROFILE" not in installed.read("__main__.py"):
+                            raise ValueError("迁入的旧实例需要先核对并绑定本机扩展")
+                switch(root, unpack(root))
         elif action == "rollback":
             target = root / "releases" / (root / "previous").read_text()
             if not target.is_dir():
@@ -609,6 +614,9 @@ def main():
             else:
                 disable(root)
             if action == "uninstall":
+                if MAC:
+                    from codex_registration import sync_registration
+                    sync_registration(root, atomic, remove=True)
                 if not MAC and not config(root).get("legacy"):
                     (Path("/etc/systemd/system") / UNIT).unlink()
                     Path("/etc/sudoers.d/hostops").unlink()
@@ -617,6 +625,12 @@ def main():
                 (root / "previous").unlink(missing_ok=True)
                 shutil.rmtree(root / "releases")
                 print("已移除程序，自有配置和历史数据已保留")
+        if MAC and action in ("install", "upgrade", "migrate"):
+            from codex_registration import sync_registration
+            try:
+                sync_registration(root, atomic, opt_in=args.register_codex)
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f"HostOps 已切换至 {current(root).name}，Codex 登记未完成：{error}") from error
         print(action, current(root).name if current(root) else "ok")
 
 
