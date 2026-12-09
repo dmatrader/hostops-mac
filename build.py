@@ -8,7 +8,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 HERE = Path(__file__).resolve().parent
 MAC = HERE / "app"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 
 def mac_watcher():

@@ -1151,19 +1151,54 @@ def _entry_path(proc, cmdline, cwd):
     return proc.exe() or ""
 
 
-def _proc_info(proc: psutil.Process) -> dict[str, Any] | None:
+def _process_entry_script(argv: list[str], cwd: str) -> str | None:
+    """只认解释器的入口文件，不把解释器本身、预加载项或业务参数当作入口。"""
+    python = _is_python_executable(argv[0])
+    if not python and not _is_node_executable(argv[0]):
+        return None
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        flag = argv[i]
+        i += 1
+        if flag == "--":
+            break
+        if python:
+            if flag in {"-W", "-X", "--check-hash-based-pycs"}:
+                i += 1
+            elif not (re.fullmatch(r"-[bBdEiIOPqsStuvx]+", flag) or flag.startswith(("-W", "-X"))):
+                return None  # -c、-m、标准输入或无法确定参数个数
+        elif flag in _RUNTIME_FLAGS_WITH_VALUE:
+            i += 1
+        elif flag not in {"--inspect", "--inspect-brk", "--enable-source-maps",
+                          "--no-warnings", "--experimental-vm-modules"} and not (
+                flag.startswith("--") and "=" in flag and flag.split("=", 1)[0] not in {"--eval", "--print"}):
+            return None
+    if i >= len(argv) or not argv[i] or argv[i] == "-":
+        return None
+    entry = Path(argv[i])
+    if not entry.is_absolute() and not cwd:
+        return None
+    try:
+        path = (Path(cwd) / entry).resolve()
+        return str(path) if path.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _proc_info(proc: psutil.Process, cmdline: list[str], *, include_all: bool) -> dict[str, Any] | None:
     try:
         with proc.oneshot():
-            cmdline = proc.cmdline()
-            if not cmdline:
+            cwd = proc.cwd() or ""
+            script = _process_entry_script(cmdline, cwd)
+            if (not include_all and proc.pid != os.getpid()
+                    and not _in_scope_path(cwd) and not _in_scope_path(script)):
                 return None
-            cwd = proc.cwd() if proc.cwd() else ""
             display_cmd, py_source = _format_cmdline_display(cmdline, proc)
             return {
                 "pid": proc.pid,
                 "name": proc.name(),
                 "program": _program_display_name(cmdline, cwd),
-                "program_path": _entry_path(proc, cmdline, cwd),
+                "program_path": script or _entry_path(proc, cmdline, cwd),
                 "cmdline": display_cmd,
                 "cmdline_raw": " ".join(cmdline),
                 "python_env": py_source,
@@ -1234,7 +1269,7 @@ def _scan_processes(*, include_all: bool = True) -> list[dict[str, Any]]:
                 continue
             if not include_all and kind == "node" and _is_codex_repl_helper(proc, cmd_parts):
                 continue
-            info = _proc_info(proc)
+            info = _proc_info(proc, cmd_parts, include_all=include_all)
             if info:
                 info["kind"] = kind
                 out.append(info)
@@ -2552,8 +2587,6 @@ def api_processes():
         p["web_urls"] = urls
         p["web_url"] = urls[0] if urls else None
     _mark_self(procs)
-    if not include_all:
-        procs = [p for p in procs if _row_in_default_scope(p)]
     return jsonify(procs)
 
 

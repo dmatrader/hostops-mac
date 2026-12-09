@@ -1,6 +1,8 @@
 """Process-page filtering must not turn a script name into an ownership rule."""
+import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import psutil
 
@@ -10,7 +12,7 @@ import agent_process_console as console
 class ProcessScopeTest(unittest.TestCase):
     def setUp(self):
         self.bin = "/Applications/Codex.app/Contents/Resources/cua_node/bin/"
-        self.proc = Mock(pid=200, info={"name": "node"})
+        self.proc = MagicMock(pid=200, info={"name": "node"})
         self.proc.exe.return_value = self.bin + "node"
         self.parent = self.proc.parent.return_value
         self.parent.exe.return_value = self.bin + "node_repl"
@@ -35,6 +37,53 @@ class ProcessScopeTest(unittest.TestCase):
         self.assertTrue(console._is_codex_repl_helper(self.proc, argv))
         self.parent.cmdline.return_value = ["node", "/project/kernel.js"]
         self.assertFalse(console._is_codex_repl_helper(self.proc, argv))
+
+    def test_default_process_scope_uses_entry_only_and_keeps_cwd_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace = root / "my workspace"
+            workspace.mkdir()
+            script = workspace / "collector.py"
+            other = root / "outside.py"
+            server = workspace / "server.js"
+            for path in (script, other, server):
+                path.touch()
+            link = workspace / "link.py"
+            link.symlink_to(other)
+            with patch.object(console, "DEFAULT_SCOPE_ROOTS", (workspace,)), \
+                    patch.object(psutil, "process_iter", return_value=[self.proc]), \
+                    patch.object(console, "_display_ports", return_value=[]), \
+                    patch.object(console, "_process_resource_usage", return_value={}), \
+                    patch.object(console, "_format_cmdline_display", return_value=("test", "")):
+                self.proc.create_time.return_value = 1234567890.25
+                self.proc.exe.return_value = str(workspace / "venv/bin/python")
+                self.proc.name.return_value = "Python"
+                self.proc.info["name"] = "Python"
+                def rows(argv, cwd="/", all_flag=0):
+                    self.proc.cmdline.return_value = list(map(str, argv))
+                    self.proc.cwd.return_value = str(cwd)
+                    with console.app.test_request_context(f"/api/processes?all={all_flag}"):
+                        return console.api_processes().get_json()
+
+                launch = ["python", "-u", script, "collect"]
+                row, = rows(launch)
+                self.assertEqual((row["pid"], row["started"], row["program_path"]),
+                                 (200, 1234567890.25, str(script)))
+                self.assertTrue(rows(["python", other], workspace))
+                self.assertTrue(rows(["python", "-X", "dev", script.relative_to(root)], root))
+                self.assertFalse(console._row_in_default_scope(row))  # 端口及 Web 页仍按 cwd
+                for argv in (["python", other, script], ["python", link, script],
+                             ["python", "-B", "-u", "-c", str(script)],
+                             ["python", "-m", "example", script], ["python", "-", script],
+                             ["python", "-X", script, other], ["python", workspace / "missing.py"]):
+                    with self.subTest(argv=argv):
+                        self.assertFalse(rows(argv))
+                        self.assertTrue(rows(argv, all_flag=1))
+                self.proc.info["name"] = "node"
+                self.assertTrue(rows(["node", "--require", other, server]))
+                for argv in (["node", "--require", server, other], ["node", "-p", server],
+                             ["node", "--eval=code", server], ["node", other, server]):
+                    self.assertFalse(rows(argv))
 
     def test_keep_business_scripts_and_uncertain_processes(self):
         for args in (["node", "/project/kernel.js"], ["node", "/tmp/.tmpXYZ/server.js"],
