@@ -931,7 +931,7 @@ def dispatch(argv: Sequence[str]) -> tuple[dict[str, Any], int]:
             return fail("INVALID_AUTOSTART_CANDIDATE", "程序不在已审核的自启候选清单中"), 2
         return ctl(["adopt", candidate_id], timeout=120.0)
     services = load_services()
-    if command in {"list", "status", "doctor"} and len(argv) == 1:
+    if command in {"list", "status", "doctor", "overview-context"} and len(argv) == 1:
         return ctl([command])
     if command == "details" and len(argv) == 1:
         return details(services), 0

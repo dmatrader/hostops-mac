@@ -485,6 +485,9 @@
     const serviceList = request('api/services', {signal}).then(data => {
       if (!signal.aborted) renderServices(data.services);
     });
+    // The diagnostic handler shares the service snapshot. Start it now, then paint
+    // the service list independently of the slower host checks.
+    const diagnostics = Promise.allSettled([request('api/overview', {signal})]);
     const [overviewResult, serviceResult] = await Promise.allSettled([overview, serviceList]);
     if (signal.aborted) return;
     const failure = [overviewResult, serviceResult].find(result => result.status === 'rejected');
@@ -496,9 +499,9 @@
     }
     const candidates = refreshAutostartCandidates(signal);
     try {
-      const data = overviewResult.value?.summary
-        ? overviewResult.value
-        : await request('api/overview', {signal});
+      const [result] = await diagnostics;
+      if (result.status === 'rejected') throw result.reason;
+      const data = result.value;
       if (!signal.aborted) {
         overviewDiagnostics = data;
         renderOverview(data);
@@ -512,6 +515,7 @@
       }
     }
     await candidates;
+    if (mainRefresh?.signal === signal) mainRefresh = null;
   }
 
   function pushSeries(key, value) {
@@ -1089,7 +1093,7 @@
     });
     window.addEventListener('pagehide', stopPerformancePolling);
     normalTimer = (globalThis.hostopsPoll || setInterval)(() => {
-      if (document.visibilityState === 'visible' && ['overview', 'services'].includes(activeTab)) return refreshMain();
+      if (!mainRefresh && document.visibilityState === 'visible' && ['overview', 'services'].includes(activeTab)) return refreshMain();
     }, 15000);
     await refreshMain();
   }

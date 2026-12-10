@@ -40,6 +40,7 @@ are an optional pair written by ``stop --retire``.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import copy
 import errno
@@ -2339,8 +2340,8 @@ def declared_port_status(service: Service) -> dict[str, Any] | None:
     return result
 
 
-def doctor(services: list[Service], ctx: Context) -> tuple[dict[str, Any], list[str], str | None]:
-    statuses = [service_status(service, ctx) for service in services]
+def doctor(services: list[Service], ctx: Context, *, host_only: bool = False) -> tuple[dict[str, Any], list[str], str | None]:
+    statuses = [] if host_only else [service_status(service, ctx) for service in services]
     warnings: list[str] = []
     for service, status in zip(services, statuses):
         if not status["systemd"]["query_ok"]:
@@ -2382,7 +2383,7 @@ def doctor(services: list[Service], ctx: Context) -> tuple[dict[str, Any], list[
     ports = [port for service in services if (port := declared_port_status(service)) is not None]
     status_by_id = {status["id"]: status for status in statuses}
     service_by_id = {service.id: service for service in services}
-    for port in ports:
+    for port in ports if not host_only else ():
         service = service_by_id[port["service"]]
         status = status_by_id[port["service"]]
         if port["listening"] is False and (
@@ -2501,6 +2502,7 @@ def build_parser() -> SafeArgumentParser:
 
     doctor_parser = subparsers.add_parser("doctor", help="执行只读诊断")
     add_json(doctor_parser)
+    add_json(subparsers.add_parser("overview-context", help="只读主机诊断，服务状态由调用方复用"))
 
     candidates_parser = subparsers.add_parser("candidates", help="列出已审核的自启候选程序")
     add_json(candidates_parser)
@@ -2535,7 +2537,9 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> dict[str, Any]:
         return response(command, data={"services": statuses, "count": len(statuses)}, warnings=warnings)
     if command == "status":
         if args.service is None:
-            statuses = [service_status(service, ctx) for service in services]
+            # Bound concurrent read-only probes and preserve registry order.
+            with ThreadPoolExecutor(max_workers=3) as probes:
+                statuses = list(probes.map(lambda service: service_status(service, ctx), services))
         else:
             statuses = [service_status(lookup_service(services, args.service), ctx)]
         warnings = [f"{item['id']}: systemd unit 不可用" for item in statuses if not item["systemd"]["query_ok"]]
@@ -2560,8 +2564,8 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> dict[str, Any]:
     if command == "logs":
         service = lookup_service(services, args.service)
         return response(command, data=read_logs(service, args.lines, ctx))
-    if command == "doctor":
-        data, warnings, recommended = doctor(services, ctx)
+    if command in {"doctor", "overview-context"}:
+        data, warnings, recommended = doctor(services, ctx, host_only=command == "overview-context")
         return response(command, data=data, warnings=warnings, recommended_action=recommended)
     if command == "candidates":
         candidates = load_autostart_candidates(ctx)

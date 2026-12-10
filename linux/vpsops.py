@@ -9,6 +9,7 @@ unit、PID、路径或命令。服务器 ID、管理服务 ID、入口路径、�
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import base64
 import collections
@@ -507,8 +508,13 @@ class VpsOpsControlClient:
             raise RuntimeError(f"受控命令输出无效（exit={result.returncode}）{suffix}") from exc
         if result.returncode != 0 or not payload.get("ok", False):
             error = payload.get("error") or {}
+            if args == ["overview-context"] and error.get("code") == "INVALID_ARGUMENT":
+                raise NotImplementedError("旧控制器使用完整体检")
             raise RuntimeError(bounded_text(error.get("message") or result.stderr or "受控命令失败"))
         return payload
+
+    def overview_context(self) -> dict[str, Any]:
+        return self._run(["overview-context"])
 
     def list_services(self) -> list[dict[str, Any]]:
         return list(self._run(["list"])["data"].get("services", []))
@@ -1538,6 +1544,33 @@ def normalize_failed_units(value: Any) -> dict[str, Any]:
     }
 
 
+def overview_diagnostics(context: Mapping[str, Any], services: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Combine host checks with the exact rows already shown in the service list."""
+    warnings = list(context.get("warnings") or [])
+    ports = {port["service"]: port for port in context["data"]["ports"]}
+    for row in services:
+        sid = row["id"]
+        active = row["active"]
+        expected = row.get("runtime_expected_state")
+        if not row["systemd"]["query_ok"]:
+            warnings.append(f"{sid}: systemd unit 不可用")
+        else:
+            if expected == "active" and not active:
+                warnings.append(f"{sid}: 运行期望 active 但当前未 active")
+            if expected == "stopped" and active:
+                warnings.append(f"{sid}: 运行期望 stopped 但当前仍 active")
+            if row.get("autostart") is True and not row["enabled"]:
+                warnings.append(f"{sid}: 声明开机自启但当前未 enabled")
+            if row.get("autostart") is False and row["enabled"]:
+                warnings.append(f"{sid}: 声明不开机自启但当前仍 enabled")
+        if row["health"]["configured"] and active and row.get("healthy") is not True:
+            warnings.append(f"{sid}: 业务 health 未通过")
+        port = ports.get(sid)
+        if port and port["listening"] is False and (active or expected == "active"):
+            warnings.append(f"{sid}: 声明端口 {port['bind']}:{port['port']} 未监听")
+    return {**context, "warnings": warnings}
+
+
 def overview_notice(
     host: Mapping[str, Any],
     services: Sequence[Mapping[str, Any]],
@@ -1969,9 +2002,13 @@ class VpsOpsApplication:
 
     def services(self, ttl: float = 60.0) -> list[dict[str, Any]]:
         def load() -> list[dict[str, Any]]:
-            rows = self.sampler.enrich_services(self.client.status(), self.client.details())
+            with ThreadPoolExecutor(max_workers=2) as reads:
+                details = reads.submit(self.client.details)
+                history = reads.submit(self._history)
+                statuses = self.client.status()
+                rows = self.sampler.enrich_services(statuses, details.result())
             latest: dict[str, dict[str, Any]] = {}
-            for operation in self._history():
+            for operation in history.result():
                 service_id = str(operation.get("service") or "")
                 if service_id and service_id not in latest:
                     latest[service_id] = operation
@@ -2054,10 +2091,21 @@ class VpsOpsApplication:
     def doctor(self) -> dict[str, Any]:
         return self.cache.get("doctor", 60.0, self.client.doctor)
 
+    def _overview_context(self) -> dict[str, Any]:
+        reader = getattr(self.client, "overview_context", None)
+        if reader:
+            try:
+                return reader()
+            except NotImplementedError:
+                pass
+        return self.doctor()
+
     def overview(self) -> dict[str, Any]:
         host = self.host()
         services = self.services()
-        doctor = self.doctor()
+        doctor = self.cache.get("overview-context", 60.0, self._overview_context)
+        if doctor.get("command") == "overview-context":
+            doctor = overview_diagnostics(doctor, services)
         failed = normalize_failed_units(self.cache.get("failed", 60.0, self.client.failed_units))
         notice = overview_notice(host, services, doctor, failed)
         abnormal = sum(
