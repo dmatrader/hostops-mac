@@ -521,6 +521,10 @@ def main():
         raise ValueError("Linux 安装和生命周期管理需要 root")
     if MAC and os.geteuid() == 0:
         raise ValueError("Mac 安装使用当前登录用户")
+    if not MAC:
+        # Service accounts must be able to traverse program directories.
+        # Private settings, backups and credentials have explicit modes.
+        os.umask(0o022)
     if action in ("install","migrate") and not root.exists():
         root.mkdir(parents=True, mode=0o700 if MAC else 0o755)
     if not root.is_dir() or (not MAC and (root.stat().st_uid or root.stat().st_mode & 0o022)):

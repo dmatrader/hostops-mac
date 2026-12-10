@@ -4,11 +4,11 @@
 
 ## 下载与选择实例
 
-收到「升级 HostOps」时先读本机运维规则、仓库 main 的 AGENTS.md 和本页。核对目标节点、服务身份、监听地址与原安装来源。用公开 Release 的同一标签下载 Linux 包和 SHA256SUMS，只校验与平台对应的一项。以下命令以已发布的 v2.0.0 为例，在新建的临时目录中执行。
+收到「升级 HostOps」时先读本机运维规则、仓库 main 的 AGENTS.md 和本页。核对目标节点、服务身份、监听地址与原安装来源。用公开 Release 的同一标签下载 Linux 包和 SHA256SUMS，只校验与平台对应的一项。以下命令以已发布的 v2.0.1 为例，在新建的临时目录中执行。
 
 ```sh
 set -eu
-tag=v2.0.0
+tag=v2.0.1
 pkg="hostops-${tag#v}-linux.pyz"
 base="https://github.com/dmatrader/hostops-mac/releases/download/$tag"
 curl -q -fLSs "$base/$pkg" -o "$pkg"

@@ -8,7 +8,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 HERE = Path(__file__).resolve().parent
 MAC = HERE / "app"
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 LINUX = HERE / "linux"
 
 
