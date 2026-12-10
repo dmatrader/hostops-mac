@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>VPS Ops 运维管理台</title>
+  <link rel="stylesheet" href="__VPSOPS_BASE_PATH__web/vpsops_styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark small" aria-hidden="true">VO</span>
+      <div>
+        <p class="eyebrow">VPS Ops</p>
+        <h1>运维管理台</h1>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="live-dot"><i></i><span id="last-refresh">正在连接</span></span>
+      <button class="button ghost" id="refresh-button" type="button">刷新</button>
+      <button class="button ghost" id="logout-button" type="button">退出</button>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="管理台功能">
+    <button class="tab active" data-tab="overview" type="button">总览</button>
+    <button class="tab" data-tab="services" type="button">服务</button>
+    <button class="tab" data-tab="performance" type="button">性能</button>
+    <button class="tab" data-tab="security" type="button">安全</button>
+    <button class="tab" data-tab="operations" type="button">最近操作</button>
+  </nav>
+
+  <main class="workspace">
+    <section class="panel active" data-panel="overview">
+      <div class="summary-card">
+        <div>
+          <p class="eyebrow">当前判断</p>
+          <h2 id="smart-summary">正在读取 VPS 状态…</h2>
+        </div>
+        <span class="summary-badge" id="summary-badge">检查中</span>
+      </div>
+      <div class="metric-grid" id="overview-metrics"></div>
+      <div class="section-heading">
+        <div><p class="eyebrow">已登记服务</p><h2>运行概况</h2></div>
+        <button class="button subtle" data-go-tab="services" type="button">管理服务</button>
+      </div>
+      <div class="service-grid compact" id="overview-services"></div>
+      <aside class="remote-access-card" aria-label="手机访问与 Telegram 状态">
+        <div>
+          <p class="eyebrow">手机访问</p>
+          <h3>浏览器控制已启用</h3>
+          <p>手机直接打开当前 HTTPS 地址，即可查看和控制已登记服务。</p>
+        </div>
+        <div class="access-status">
+          <span class="access-pill ok">手机网页 · 已启用</span>
+          <span class="access-pill" id="telegram-status">Telegram · 检查中</span>
+        </div>
+        <p class="access-note">Telegram 是可选能力，只能在服务器终端静默配置 Token 和数字账号 ID，不在网页中填写秘密。</p>
+      </aside>
+    </section>
+
+    <section class="panel" data-panel="services">
+      <div class="section-heading">
+        <div><p class="eyebrow">已登记程序</p><h2>服务管理</h2></div>
+        <p class="section-note" id="service-summary">正在读取服务状态</p>
+      </div>
+      <p class="mobile-service-tip">点按大按钮即可操作；危险动作仍会要求确认。</p>
+      <article class="autostart-panel" aria-labelledby="autostart-title">
+        <div class="autostart-copy">
+          <p class="eyebrow">一键设置</p>
+          <h3 id="autostart-title">让程序随服务器启动</h3>
+          <p>已通过安全检查的程序会出现在这里。只需确认一次，管理台会完成启动、开机自动运行和结果检查。</p>
+        </div>
+        <div class="autostart-list" id="autostart-list"><div class="autostart-empty">正在检查可用程序…</div></div>
+      </article>
+      <div class="service-grid" id="service-grid"></div>
+    </section>
+
+    <section class="panel" data-panel="performance">
+      <div class="section-heading">
+        <div><p class="eyebrow">htop-lite</p><h2>资源趋势与实时快照</h2></div>
+        <p class="section-note">历史每 5 分钟采样，实时数据仅本页可见时每 5 秒刷新 · CPU 1 核 = 100%</p>
+      </div>
+      <article class="history-panel" aria-labelledby="history-title">
+        <div class="history-head">
+          <div>
+            <p class="eyebrow">最近 24 小时</p>
+            <h3 id="history-title">CPU 与内存趋势</h3>
+          </div>
+          <span class="history-caption" id="history-caption">正在读取历史样本…</span>
+        </div>
+        <div class="history-summary" id="history-summary">
+          <span>CPU 平均 —</span><span>CPU 峰值 —</span><span>内存平均 —</span><span>内存峰值 —</span>
+        </div>
+        <div class="history-chart-grid">
+          <div class="history-chart">
+            <div class="history-chart-label"><strong>CPU</strong><span id="cpu-history-latest">最新 —</span></div>
+            <canvas id="cpu-history-chart" width="900" height="210" aria-label="最近24小时 CPU 使用率曲线"></canvas>
+          </div>
+          <div class="history-chart">
+            <div class="history-chart-label"><strong>内存</strong><span id="memory-history-latest">最新 —</span></div>
+            <canvas id="memory-history-chart" width="900" height="210" aria-label="最近24小时内存使用率曲线"></canvas>
+          </div>
+        </div>
+      </article>
+      <div class="metric-grid performance-metrics" id="performance-metrics"></div>
+      <div class="spark-grid">
+        <article class="spark-card"><span>CPU</span><canvas id="cpu-spark" width="440" height="86"></canvas></article>
+        <article class="spark-card"><span>内存</span><canvas id="memory-spark" width="440" height="86"></canvas></article>
+        <article class="spark-card"><span>网络接收</span><canvas id="network-spark" width="440" height="86"></canvas></article>
+      </div>
+      <div class="table-card">
+        <div class="table-head"><h3>登记服务资源</h3><select id="service-sort"><option value="cpu">按 CPU</option><option value="memory">按内存</option><option value="uptime">按运行时间</option></select></div>
+        <div class="table-note">服务 CPU 先显示核等效，再显示按整机 vCPU 换算的占比；例如 2.25 核不等于整机 225%。</div>
+        <div class="table-scroll"><table><thead><tr><th>服务</th><th>PID</th><th>CPU（核等效）</th><th>内存</th><th>运行时间</th></tr></thead><tbody id="performance-services"></tbody></table></div>
+      </div>
+      <div class="two-column">
+        <div class="table-card">
+          <div class="table-head"><h3>系统 Top 20 进程</h3><span>不显示命令行</span></div>
+          <div class="table-note">CPU 口径：1 核 = 100%；同时显示整机占比。</div>
+          <div class="table-scroll"><table><thead><tr><th>PID</th><th>用户</th><th>进程</th><th>CPU（核等效）</th><th>内存</th><th>运行时间</th></tr></thead><tbody id="process-table"></tbody></table></div>
+        </div>
+        <div class="table-card">
+          <div class="table-head"><h3>监听端口</h3><span>只读</span></div>
+          <div class="table-scroll"><table><thead><tr><th>协议</th><th>地址</th><th>端口</th><th>程序</th><th>PID</th></tr></thead><tbody id="port-table"></tbody></table></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" data-panel="security">
+      <div class="section-heading">
+        <div><p class="eyebrow">整机入口防护</p><h2>访问 IP 与黑名单</h2></div>
+        <button class="button subtle" id="security-refresh" type="button">刷新记录</button>
+      </div>
+      <div class="security-summary" id="security-summary">
+        <article class="security-stat"><span>防护模式</span><strong>读取中</strong><small>默认黑名单</small></article>
+        <article class="security-stat"><span>UFW</span><strong>读取中</strong><small>整机防火墙</small></article>
+        <article class="security-stat"><span>fail2ban</span><strong>读取中</strong><small>SSH 自动防爆破</small></article>
+        <article class="security-stat"><span>当前浏览器 IP</span><strong>读取中</strong><small>禁止自我封锁</small></article>
+      </div>
+
+      <article class="ip-block-card">
+        <div>
+          <p class="eyebrow">手工封锁</p>
+          <h3>封锁一个公网 IP</h3>
+          <p>规则作用于整台服务器的所有入站端口。只接受精确 IP，不接受网段、路径或命令。</p>
+        </div>
+        <div class="ip-block-form">
+          <label for="ip-block-input">公网 IPv4 或 IPv6</label>
+          <div>
+            <input id="ip-block-input" inputmode="text" autocomplete="off" spellcheck="false" placeholder="输入需要封锁的公网 IP">
+            <button class="button danger" id="ip-block-button" type="button">封锁整机访问</button>
+          </div>
+        </div>
+        <p class="security-warning">当前浏览器 IP、服务器自身 IP和正在连接的 SSH 来源受到保护。封锁只影响新的入站连接，不删除服务或修改项目配置。</p>
+      </article>
+
+      <article class="program-traffic-panel">
+        <div class="table-head">
+          <div><h3>程序访问统计</h3><small>近 24 小时 · 按固定 Caddy 路由标签聚合</small></div>
+          <span id="program-traffic-count">读取中</span>
+        </div>
+        <div class="program-traffic-controls">
+          <label>
+            <span>筛选程序、IP 或城市</span>
+            <input id="program-traffic-filter" type="search" autocomplete="off" spellcheck="false" placeholder="输入程序名、服务 ID、来源 IP 或归属地">
+          </label>
+          <label>
+            <span>响应情况</span>
+            <select id="program-traffic-status">
+              <option value="all">全部响应</option>
+              <option value="normal">仅正常</option>
+              <option value="errors">存在 4xx / 5xx</option>
+              <option value="client-error">存在 4xx</option>
+              <option value="server-error">存在 5xx</option>
+            </select>
+          </label>
+        </div>
+        <div class="table-scroll program-traffic-scroll">
+          <table class="program-traffic-table">
+            <thead><tr><th>程序</th><th>主要来源 IP</th><th>访问</th><th>独立来源</th><th>最近访问</th><th>响应</th></tr></thead>
+            <tbody id="program-traffic-table"><tr><td colspan="6">正在读取…</td></tr></tbody>
+          </table>
+        </div>
+        <p class="program-traffic-note">主要来源 IP 最多显示前 5 个，并标注该 IP 对此程序的抽样访问次数。城市归属地由服务器上的离线数据库近似查询，不会把 IP 发给第三方；使用本地中文地名表补充翻译，没有可靠对应时保留原文。只保留程序标签、来源 IP、状态码类别和时间；不记录完整网址、查询参数、Cookie 或 Authorization。</p>
+      </article>
+
+      <div class="two-column security-columns">
+        <div class="table-card">
+          <div class="table-head">
+            <h3>最近 24 小时来源</h3>
+            <span id="source-count">按需读取 · 访问日志抽样</span>
+          </div>
+          <div class="geoip-status-row">
+            <span id="geoip-status">本地城市库读取中</span>
+            <span class="geoip-attributions">
+              <a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>
+              <a href="https://www.geonames.org/" target="_blank" rel="noopener noreferrer">Chinese place names by GeoNames</a>
+            </span>
+          </div>
+          <div class="table-scroll security-source-scroll">
+            <table>
+              <thead><tr><th>IP / 程序</th><th>城市归属地</th><th>最后出现</th><th>Web</th><th>SSH</th><th>防火墙</th><th>状态</th><th></th></tr></thead>
+              <tbody id="security-source-table"><tr><td colspan="8">正在读取…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="security-side">
+          <div class="table-card">
+            <div class="table-head"><h3>手工黑名单</h3><span id="blacklist-count">0 个</span></div>
+            <div class="table-scroll"><table><thead><tr><th>IP</th><th>封锁时间</th><th>规则</th><th></th></tr></thead><tbody id="blacklist-table"><tr><td colspan="4">正在读取…</td></tr></tbody></table></div>
+          </div>
+          <div class="table-card">
+            <div class="table-head"><h3>最近安全操作</h3><span>脱敏审计</span></div>
+            <div class="table-scroll"><table><thead><tr><th>时间</th><th>IP</th><th>动作</th><th>结果</th></tr></thead><tbody id="security-operation-table"><tr><td colspan="4">暂无记录</td></tr></tbody></table></div>
+          </div>
+        </div>
+      </div>
+      <p class="security-footnote">这里只显示观察事实，城市定位是 IP 网络出口的近似结果，不能当成个人真实位置，也不会作为自动封锁依据。SSH 防爆破和手工全端口黑名单使用彼此隔离的 fail2ban jail；管理台只能维护自己创建的黑名单。</p>
+    </section>
+
+    <section class="panel" data-panel="operations">
+      <div class="section-heading">
+        <div><p class="eyebrow">脱敏审计记录</p><h2>最近操作</h2></div>
+        <button class="button subtle" id="doctor-button" type="button">运行只读 doctor</button>
+      </div>
+      <div class="table-card">
+        <div class="table-scroll"><table><thead><tr><th>时间</th><th>操作者</th><th>服务</th><th>操作</th><th>结果</th><th>健康验证</th></tr></thead><tbody id="operation-table"></tbody></table></div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="confirm-dialog" class="dialog">
+    <form method="dialog">
+      <p class="eyebrow" id="dialog-eyebrow">确认操作</p>
+      <h2 id="dialog-title">确认</h2>
+      <p id="dialog-copy"></p>
+      <div class="confirm-input-wrap" id="confirm-input-wrap">
+        <label for="confirm-input">输入服务 ID 以再次确认</label>
+        <input id="confirm-input" autocomplete="off">
+      </div>
+      <div class="dialog-actions">
+        <button class="button ghost" value="cancel">取消</button>
+        <button class="button danger" id="dialog-confirm" value="confirm">确认执行</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="autostart-dialog" class="dialog">
+    <form method="dialog">
+      <p class="eyebrow">开机自动运行</p>
+      <h2 id="autostart-dialog-title">确认开启</h2>
+      <p>现在启动这个程序，并在以后每次开机后自动运行。如果中途检查失败，管理台会恢复原状态。</p>
+      <div class="dialog-actions">
+        <button class="button ghost" value="cancel">取消</button>
+        <button class="button primary" id="autostart-dialog-confirm" value="confirm">现在启动并开启自启</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="ip-confirm-dialog" class="dialog">
+    <form method="dialog">
+      <p class="eyebrow">整机防火墙确认</p>
+      <h2 id="ip-dialog-title">确认 IP 操作</h2>
+      <p id="ip-dialog-copy"></p>
+      <div class="confirm-input-wrap" id="ip-confirm-input-wrap">
+        <label for="ip-confirm-input">再次输入目标 IP</label>
+        <input id="ip-confirm-input" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="dialog-actions">
+        <button class="button ghost" value="cancel">取消</button>
+        <button class="button danger" id="ip-dialog-confirm" value="confirm">确认执行</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="log-dialog" class="dialog log-dialog">
+    <form method="dialog">
+      <div class="log-toolbar">
+        <div><p class="eyebrow">按需读取 · 已脱敏</p><h2 id="log-title">服务日志</h2></div>
+        <button class="button ghost" value="cancel">关闭</button>
+      </div>
+      <div class="log-options">
+        <label>行数 <select id="log-lines"><option>100</option><option selected>200</option><option>500</option></select></label>
+        <label class="switch"><input id="log-errors-only" type="checkbox"> 仅看明显错误</label>
+        <button class="button subtle" id="reload-logs" type="button">重新加载</button>
+      </div>
+      <pre id="log-output">尚未加载</pre>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status"></div>
+  <script src="__VPSOPS_BASE_PATH__web/vpsops_app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>登录 · VPS Ops</title>
+  <link rel="stylesheet" href="__VPSOPS_BASE_PATH__web/vpsops_styles.css">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="brand-mark" aria-hidden="true">VO</div>
+    <p class="eyebrow">VPS Ops 平台管理入口</p>
+    <h1>VPS 运维管理台</h1>
+    <p class="login-copy">只控制已登记服务，不提供 Shell、文件管理或任意进程操作。</p>
+    <form id="login-form" autocomplete="on">
+      <label for="password">管理密码</label>
+      <input id="password" name="password" type="password" minlength="12" required
+             autocomplete="current-password" autofocus>
+      <button class="button primary wide" type="submit">安全登录</button>
+      <p class="form-error" id="login-error" role="alert"></p>
+    </form>
+  </main>
+  <script src="__VPSOPS_BASE_PATH__web/vpsops_app.js" defer></script>
+</body>
+</html>

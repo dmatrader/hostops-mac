@@ -1,3 +1,4 @@
+import tomllib
 import plistlib
 import re
 import subprocess
@@ -34,3 +35,34 @@ def mac_plan(root, args, cfg, domain):
         (backup / path.name).write_bytes(raw)
     cfg.update(legacy=True,label=label)
     return cfg
+
+
+def linux_plan(args):
+    unit = args.unit
+    if not unit or not re.fullmatch(r"[a-zA-Z0-9_.-]+\.service", unit):
+        raise ValueError("请指定原有管理台的 systemd Unit")
+    def prop(name):
+        return subprocess.check_output(["systemctl","show","--value","-p", name, unit], text=True).strip()
+    user = prop("User")
+    if not user or user == "root":
+        raise ValueError("原管理台必须使用独立非 root 服务用户")
+    pid = int(prop("MainPID"))
+    argv = (Path("/proc") / str(pid) / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+    entry = next((value for value in argv[1:] if not value.startswith("-")), "")
+    if len(argv) < 6 or Path(entry).name not in ("vpsops.py", user.replace("-", "_") + ".py"):
+        raise ValueError("所选 Unit 当前未运行原 vpsops 管理台")
+    public = Path(argv[argv.index("--config")+1])
+    private = Path(argv[argv.index("--private-config")+1])
+    if not public.is_absolute() or not private.is_absolute() or not Path(argv[0]).is_absolute():
+        raise ValueError("需要旧 Unit 的绝对配置及解释器路径")
+    server = tomllib.loads(public.read_text())["server"]
+    port = server["port"]
+    base = server["base_path"]
+    if type(port) is not int or not 1024 <= port <= 65535 or not re.fullmatch(r"/[A-Za-z0-9_/-]+/",base):
+        raise ValueError("旧配置的端口或管理路径无效")
+    drop = Path("/etc/systemd/system") / (unit + ".d") / "99-hostops-entry.conf"
+    if drop.exists():
+        raise ValueError("已有同名 Unit 覆盖文件")
+    probe = "http://127.0.0.1:" + str(server["port"]) + server["base_path"].rstrip("/") + "/api/hostops/ready"
+    return {"legacy":True,"unit":unit,"dropin":str(drop),"python":argv[0],"public":str(public),
+            "private":str(private),"port":server["port"],"probe":probe}

@@ -238,7 +238,7 @@ def unpack(root):
                     dest = stage / name[4:]
                     if not dest.resolve().is_relative_to(stage):
                         raise ValueError("制品路径无效")
-                    atomic(dest, z.read(name), 0o755 if dest.name in ("wrapper","launcher","control","disk_event_watcher") else 0o644)
+                    atomic(dest, z.read(name), 0o755 if dest.name in ("wrapper","launcher","control","password","disk_event_watcher") else 0o644)
             atomic(stage / "hostops.pyz", data)
             stage.rename(release)
         finally:
@@ -277,13 +277,14 @@ def install_linux_service(root):
     if unit.exists() and unit.read_bytes() != linux_unit(root):
         raise ValueError("已有不同的 HostOps Unit")
     atomic(unit, linux_unit(root))
-    rule = f"hostops ALL=(root) NOPASSWD: {root}/current/wrapper\n".encode()
+    old_rule = f"hostops ALL=(root) NOPASSWD: {root}/current/wrapper\n".encode()
+    rule = old_rule + f'hostops ALL=(root) NOPASSWD: {root}/current/password ""\n'.encode()
     with tempfile.NamedTemporaryFile() as test:
         test.write(rule)
         test.flush()
         run("visudo", "-cf", test.name)
     path = Path("/etc/sudoers.d/hostops")
-    if path.exists() and path.read_bytes() != rule:
+    if path.exists() and path.read_bytes() not in (old_rule, rule):
         raise ValueError("已有不同的 HostOps sudoers 文件")
     atomic(path, rule, 0o440)
 
@@ -350,6 +351,7 @@ base_path="/hostops/"
 data_dir="{state}"
 [control]
 wrapper_path="{root}/current/wrapper"
+password_helper_path="{root}/current/password"
 """.encode())
     sys.path.insert(0, str(app))
     import vpsops
@@ -358,7 +360,7 @@ wrapper_path="{root}/current/wrapper"
         atomic(credential, (secrets.token_urlsafe(30) + "\n").encode(), 0o600)
     if not private.exists():
         secret = vpsops.SecretConfig(password_hash=vpsops.make_password_hash(credential.read_text().strip()),
-                                     session_secret=secrets.token_urlsafe(48))
+                                     session_secret=secrets.token_urlsafe(48), password_change_required=True)
         vpsops.write_private(private, secret, "hostops")
     install_linux_service(root)
     return {"python": "/usr/bin/python3", "public": str(public), "private": str(private),
@@ -472,7 +474,7 @@ def main():
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("command", choices=("install","upgrade","rollback","serve","enable",
                                            "disable","status","watchdog","uninstall","migrate","restore-legacy")
-                        + (("ai-guide",) if MAC else ()))
+                        + ("ai-guide",))
     parser.add_argument("--port", type=int, default=8765 if MAC else 9010)
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--mac-state", type=Path)
@@ -487,7 +489,8 @@ def main():
         parser.error("--register-codex 仅用于 install、upgrade 或 migrate")
     if args.command == "ai-guide":
         with ZipFile(sys.argv[0]) as archive:
-            print(archive.read("app/单机管理台_Mac版AI接手说明.md").decode(), end="")
+            guide = "单机管理台_Mac版AI接手说明.md" if MAC else "单机管理台_Linux版AI接手说明.md"
+            print(archive.read("app/" + guide).decode(), end="")
         return
     root = args.root.expanduser().resolve()
     if not MAC and (sys.platform != "linux" or root != LINUX_ROOT):
